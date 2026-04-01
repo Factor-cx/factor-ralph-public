@@ -1,0 +1,334 @@
+struct StakePositionV2 {
+    mut originator: Address,
+    mut locked: U256,
+    mut released: Bool
+}
+
+Contract StakingVaultV2(
+    accessController: AccessController,
+    stakeTokenId: ByteVec,
+    mut treasury: Address,
+    mut poolFactoryId: ByteVec
+) implements IStakingVaultV2Like {
+    mapping[U256, Address] poolVaults
+    mapping[U256, StakePositionV2] stakes
+    mapping[U256, U256] slashed
+
+    event TreasuryUpdated(oldTreasury: Address, newTreasury: Address)
+    event PoolFactoryUpdated(oldPoolFactoryId: ByteVec, newPoolFactoryId: ByteVec)
+    event PoolVaultRegistered(poolId: U256, vault: Address)
+    event StakeLocked(poolId: U256, originator: Address, amount: U256)
+    event StakeToppedUp(poolId: U256, originator: Address, amount: U256)
+    event StakeSlashedToPool(poolId: U256, amount: U256, poolVault: Address)
+    event StakeSlashed(poolId: U256, amount: U256, recipient: Address)
+    event StakeSlashedForWithdrawal(
+        poolId: U256,
+        userAmount: U256,
+        userRecipient: Address,
+        feeAmount: U256,
+        feeRecipient: Address
+    )
+    event StakeUnlocked(poolId: U256, originator: Address, amount: U256)
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        Unauthorized = 1
+        InvalidPoolFactory = 2
+        InvalidTreasury = 3
+        InvalidOriginator = 4
+        InvalidAmount = 5
+        PoolNotFound = 6
+        PoolOriginatorMismatch = 7
+        StakeAlreadyLocked = 8
+        StakeNotLocked = 9
+        PoolVaultNotRegistered = 10
+        InvalidCaller = 11
+        SlashTooLarge = 12
+    }
+
+    pub fn getRemainingStake(poolId: U256) -> U256 {
+        if (!stakes.contains!(poolId)) {
+            return 0
+        }
+
+        let stake = stakes[poolId]
+        if (stake.locked == 0) {
+            return 0
+        }
+
+        if (!slashed.contains!(poolId)) {
+            return stake.locked
+        }
+
+        return stake.locked - slashed[poolId]
+    }
+
+    pub fn getPoolVault(poolId: U256) -> Address {
+        if (!poolVaults.contains!(poolId)) {
+            return nullContractAddress!()
+        }
+
+        return poolVaults[poolId]
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setTreasury(newTreasury: Address) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(
+            accessController.hasAdmin(caller) || accessController.hasOperator(caller),
+            ErrorCodes.Unauthorized
+        )
+        assert!(newTreasury != nullContractAddress!(), ErrorCodes.InvalidTreasury)
+
+        let oldTreasury = treasury
+        treasury = newTreasury
+
+        emit TreasuryUpdated(oldTreasury, newTreasury)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setPoolFactory(newPoolFactoryId: ByteVec) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasAdmin(caller), ErrorCodes.Unauthorized)
+        assert!(newPoolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+
+        let oldPoolFactoryId = poolFactoryId
+        poolFactoryId = newPoolFactoryId
+
+        emit PoolFactoryUpdated(oldPoolFactoryId, newPoolFactoryId)
+    }
+
+    @using(preapprovedAssets = true, checkExternalCaller = false)
+    pub fn registerPoolVault(poolId: U256, vault: Address) -> () {
+        assertNotPaused()
+        assert!(poolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+        assert!(vault != nullContractAddress!(), ErrorCodes.PoolNotFound)
+
+        let expectedVault = getPoolFactory().getPool(poolId)
+        assert!(expectedVault == vault, ErrorCodes.PoolNotFound)
+        assert!(getPoolFactory().isValidPool(vault), ErrorCodes.PoolNotFound)
+
+        let originator = getPoolLifecycle(vault).getOriginator()
+        let externalCaller = externalCallerAddress!()
+        let immediateCaller = callerAddress!()
+        let authorized = if (isCalledFromTxScript!()) {
+            externalCaller == originator
+        } else {
+            immediateCaller == contractIdToAddress!(poolFactoryId) || accessController.hasAdmin(externalCaller)
+        }
+        assert!(authorized, ErrorCodes.Unauthorized)
+
+        if (poolVaults.contains!(poolId)) {
+            poolVaults[poolId] = vault
+        } else {
+            poolVaults.insert!(externalCaller, poolId, vault)
+        }
+
+        emit PoolVaultRegistered(poolId, vault)
+    }
+
+    @using(preapprovedAssets = true, payToContractOnly = true, checkExternalCaller = false)
+    pub fn lockStake(poolId: U256, originator: Address, amount: U256) -> () {
+        assertNotPaused()
+        assert!(poolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+        assert!(originator != nullContractAddress!(), ErrorCodes.InvalidOriginator)
+        assert!(amount > 0, ErrorCodes.InvalidAmount)
+
+        let poolAddress = getPoolFactory().getPool(poolId)
+        assert!(poolAddress != nullContractAddress!(), ErrorCodes.PoolNotFound)
+        let poolOriginator = getPoolLifecycle(poolAddress).getOriginator()
+        assert!(poolOriginator == originator, ErrorCodes.PoolOriginatorMismatch)
+
+        let externalCaller = externalCallerAddress!()
+        let immediateCaller = callerAddress!()
+        let authorized = if (isCalledFromTxScript!()) {
+            externalCaller == originator
+        } else {
+            immediateCaller == contractIdToAddress!(poolFactoryId)
+        }
+        assert!(authorized, ErrorCodes.Unauthorized)
+
+        if (stakes.contains!(poolId)) {
+            let stake = stakes[poolId]
+            assert!(stake.locked == 0 || stake.released, ErrorCodes.StakeAlreadyLocked)
+        }
+
+        transferTokenToSelf!(originator, stakeTokenId, amount)
+
+        let stake = StakePositionV2 {
+            originator,
+            locked: amount,
+            released: false
+        }
+        if (stakes.contains!(poolId)) {
+            stakes[poolId] = stake
+            slashed[poolId] = 0
+        } else {
+            stakes.insert!(externalCaller, poolId, stake)
+            if (slashed.contains!(poolId)) {
+                slashed[poolId] = 0
+            } else {
+                slashed.insert!(externalCaller, poolId, 0)
+            }
+        }
+
+        emit StakeLocked(poolId, originator, amount)
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, payToContractOnly = true, checkExternalCaller = false)
+    pub fn topUpStake(poolId: U256, originator: Address, amount: U256) -> () {
+        assertNotPaused()
+        assert!(poolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+        assert!(originator != nullContractAddress!(), ErrorCodes.InvalidOriginator)
+        assert!(amount > 0, ErrorCodes.InvalidAmount)
+        assert!(stakes.contains!(poolId), ErrorCodes.StakeNotLocked)
+        assert!(poolVaults.contains!(poolId), ErrorCodes.PoolVaultNotRegistered)
+
+        let poolVault = poolVaults[poolId]
+        assert!(callerAddress!() == poolVault, ErrorCodes.InvalidCaller)
+
+        let mut stake = stakes[poolId]
+        assert!(!stake.released && stake.locked > 0, ErrorCodes.StakeNotLocked)
+        assert!(stake.originator == originator, ErrorCodes.PoolOriginatorMismatch)
+
+        transferTokenToSelf!(originator, stakeTokenId, amount)
+
+        stake.locked = stake.locked + amount
+        stakes[poolId] = stake
+
+        emit StakeToppedUp(poolId, originator, amount)
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn slashToPool(poolId: U256, amount: U256) -> () {
+        assertNotPaused()
+        assert!(amount > 0, ErrorCodes.InvalidAmount)
+        assert!(stakes.contains!(poolId), ErrorCodes.StakeNotLocked)
+        assert!(poolVaults.contains!(poolId), ErrorCodes.PoolVaultNotRegistered)
+
+        let poolVault = poolVaults[poolId]
+        assert!(callerAddress!() == poolVault, ErrorCodes.InvalidCaller)
+
+        let remainingStake = getRemainingStake(poolId)
+        assert!(amount <= remainingStake, ErrorCodes.SlashTooLarge)
+
+        slashed[poolId] = slashed[poolId] + amount
+        transferTokenFromSelf!(poolVault, stakeTokenId, amount)
+
+        emit StakeSlashedToPool(poolId, amount, poolVault)
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn slashTo(poolId: U256, amount: U256, recipient: Address) -> () {
+        assertNotPaused()
+        assert!(amount > 0, ErrorCodes.InvalidAmount)
+        assert!(recipient != nullContractAddress!(), ErrorCodes.InvalidCaller)
+        assert!(stakes.contains!(poolId), ErrorCodes.StakeNotLocked)
+        assert!(poolVaults.contains!(poolId), ErrorCodes.PoolVaultNotRegistered)
+
+        let poolVault = poolVaults[poolId]
+        assert!(callerAddress!() == poolVault, ErrorCodes.InvalidCaller)
+
+        let remainingStake = getRemainingStake(poolId)
+        assert!(amount <= remainingStake, ErrorCodes.SlashTooLarge)
+
+        slashed[poolId] = slashed[poolId] + amount
+        transferTokenFromSelf!(recipient, stakeTokenId, amount)
+
+        emit StakeSlashed(poolId, amount, recipient)
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn slashForWithdrawal(
+        poolId: U256,
+        userAmount: U256,
+        userRecipient: Address,
+        feeAmount: U256,
+        feeRecipient: Address
+    ) -> () {
+        assertNotPaused()
+        assert!(stakes.contains!(poolId), ErrorCodes.StakeNotLocked)
+        assert!(poolVaults.contains!(poolId), ErrorCodes.PoolVaultNotRegistered)
+
+        let poolVault = poolVaults[poolId]
+        assert!(callerAddress!() == poolVault, ErrorCodes.InvalidCaller)
+        assert!(
+            userAmount > 0 || feeAmount > 0,
+            ErrorCodes.InvalidAmount
+        )
+        if (userAmount > 0) {
+            assert!(userRecipient != nullContractAddress!(), ErrorCodes.InvalidCaller)
+        }
+        if (feeAmount > 0) {
+            assert!(feeRecipient != nullContractAddress!(), ErrorCodes.InvalidCaller)
+        }
+
+        let totalSlashAmount = userAmount + feeAmount
+        let remainingStake = getRemainingStake(poolId)
+        assert!(totalSlashAmount <= remainingStake, ErrorCodes.SlashTooLarge)
+
+        slashed[poolId] = slashed[poolId] + totalSlashAmount
+        if (userAmount > 0) {
+            transferTokenFromSelf!(userRecipient, stakeTokenId, userAmount)
+        }
+        if (feeAmount > 0) {
+            transferTokenFromSelf!(feeRecipient, stakeTokenId, feeAmount)
+        }
+
+        emit StakeSlashedForWithdrawal(
+            poolId,
+            userAmount,
+            userRecipient,
+            feeAmount,
+            feeRecipient
+        )
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn unlock(poolId: U256) -> () {
+        assertNotPaused()
+        if (!stakes.contains!(poolId) || !poolVaults.contains!(poolId)) {
+            return
+        }
+
+        let poolVault = poolVaults[poolId]
+        assert!(callerAddress!() == poolVault, ErrorCodes.InvalidCaller)
+
+        let mut stake = stakes[poolId]
+        if (stake.released) {
+            return
+        }
+
+        let remaining = getRemainingStake(poolId)
+        stake.released = true
+        stakes[poolId] = stake
+
+        if (remaining > 0) {
+            transferTokenFromSelf!(stake.originator, stakeTokenId, remaining)
+        }
+
+        let unlockedOriginator = stake.originator
+        stake.originator = nullContractAddress!()
+        stake.locked = 0
+        stakes[poolId] = stake
+        slashed[poolId] = 0
+
+        emit StakeUnlocked(poolId, unlockedOriginator, remaining)
+    }
+
+    fn getPoolFactory() -> IPoolFactoryV2Like {
+        return IPoolFactoryV2Like(poolFactoryId)
+    }
+
+    fn getPoolLifecycle(poolAddress: Address) -> IPoolLifecycleV2Like {
+        return IPoolLifecycleV2Like(addressToContractId!(poolAddress))
+    }
+
+    fn assertNotPaused() -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+    }
+}

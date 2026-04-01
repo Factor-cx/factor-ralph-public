@@ -1,0 +1,558 @@
+const RECEIVABLE_V2_BYTES32_SIZE = 32
+const RECEIVABLE_V2_MAX_DEFAULT_PROPENSITY = 100
+const RECEIVABLE_V2_ID_ENCODED_SIZE = 32
+const RECEIVABLE_V2_NAV_FRESHNESS_WINDOW = 86400000
+
+struct ReceivableV2 {
+    mut owner: Address,
+    mut fundingValue: U256,
+    mut boundPoolId: U256,
+    mut status: U256,
+    mut maturityTimestamp: U256,
+    mut defaultPropensity: U256,
+    mut bindingCommitment: ByteVec,
+    mut bindingHash: ByteVec,
+    mut metadataRef: ByteVec,
+    mut currentNav: U256,
+    mut lastNavUpdateTimestamp: U256,
+    mut navInitialized: Bool
+}
+
+struct PoolNavStateV2 {
+    mut aggregateFundingValue: U256,
+    mut aggregateNav: U256,
+    mut lastNavSnapshotTimestamp: U256
+}
+
+Contract ReceivableRegistry(
+    accessController: AccessController,
+    mut poolFactoryId: ByteVec,
+    mut navUpdater: Address,
+    mut nextReceivableId: U256
+) implements IReceivableRegistryV2Like {
+    mapping[U256, ReceivableV2] receivables
+    mapping[U256, PoolNavStateV2] poolNavStates
+    mapping[U256, U256] poolBoundReceivableCounts
+    mapping[ByteVec, U256] poolReceivableIds
+
+    event PoolFactoryUpdated(oldPoolFactoryId: ByteVec, newPoolFactoryId: ByteVec)
+    event NavUpdaterUpdated(oldNavUpdater: Address, newNavUpdater: Address)
+    event ReceivableCreated(receivableId: U256, owner: Address, fundingValue: U256)
+    event ReceivableMinted(
+        receivableId: U256,
+        owner: Address,
+        fundingValue: U256,
+        maturityTimestamp: U256,
+        defaultPropensity: U256,
+        bindingCommitment: ByteVec,
+        metadataRef: ByteVec
+    )
+    event ReceivableBound(receivableId: U256, poolId: U256, originator: Address, bindingHash: ByteVec)
+    event ReceivableStatusUpdated(receivableId: U256, oldStatus: U256, newStatus: U256)
+    event ReceivableDefaulted(receivableId: U256)
+    event ReceivableBurned(receivableId: U256, actor: Address)
+    event ReceivableNavUpdated(receivableId: U256, nav: U256, navTimestamp: U256)
+    event PoolNavSnapshotUpdated(
+        poolId: U256,
+        aggregateFundingValue: U256,
+        aggregateNav: U256,
+        shortfall: U256,
+        snapshotTimestamp: U256
+    )
+
+    enum ReceivableStatus {
+        Active = 0
+        Defaulted = 1
+        Settled = 2
+    }
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        Unauthorized = 1
+        DuplicateReceivable = 2
+        MissingReceivable = 3
+        InvalidOwner = 4
+        InvalidFundingValue = 5
+        AlreadyBound = 6
+        InvalidPoolFactory = 7
+        PoolNotFound = 8
+        NotOriginator = 9
+        InvalidStatus = 10
+        PoolOriginatorMismatch = 11
+        InvalidCaller = 12
+        InactiveReceivable = 13
+        InvalidMaturityTimestamp = 14
+        InvalidDefaultPropensity = 15
+        InvalidBindingCommitment = 16
+        InvalidBindingHash = 17
+        InvalidMetadataRef = 18
+        InvalidNavUpdater = 19
+        NavNotInitialized = 20
+        StaleNav = 21
+        BoundReceivable = 22
+        InvalidNavTimestamp = 23
+        InvalidSnapshotEncoding = 24
+        SnapshotCountMismatch = 25
+        InvalidSnapshotOrder = 26
+    }
+
+    pub fn getReceivable(receivableId: U256) -> (Address, U256, U256, U256, Bool) {
+        if (!receivables.contains!(receivableId)) {
+            return nullContractAddress!(), 0, 0, 0, false
+        }
+
+        let receivable = receivables[receivableId]
+        return receivable.owner, receivable.fundingValue, receivable.boundPoolId, receivable.status, true
+    }
+
+    pub fn getReceivableDetails(
+        receivableId: U256
+    ) -> (Address, U256, U256, U256, U256, U256, ByteVec, ByteVec, ByteVec, U256, U256, Bool, Bool) {
+        if (!receivables.contains!(receivableId)) {
+            return nullContractAddress!(), 0, 0, 0, 0, 0, b``, b``, b``, 0, 0, false, false
+        }
+
+        let receivable = receivables[receivableId]
+        return receivable.owner,
+            receivable.fundingValue,
+            receivable.boundPoolId,
+            receivable.status,
+            receivable.maturityTimestamp,
+            receivable.defaultPropensity,
+            receivable.bindingCommitment,
+            receivable.bindingHash,
+            receivable.metadataRef,
+            receivable.currentNav,
+            receivable.lastNavUpdateTimestamp,
+            receivable.navInitialized,
+            true
+    }
+
+    pub fn getPoolNavState(poolId: U256) -> (U256, U256, U256, U256, Bool, Bool) {
+        if (!poolNavStates.contains!(poolId)) {
+            return 0, 0, 0, 0, false, false
+        }
+
+        let poolNavState = poolNavStates[poolId]
+        let shortfall = if (poolNavState.aggregateFundingValue > poolNavState.aggregateNav) {
+            poolNavState.aggregateFundingValue - poolNavState.aggregateNav
+        } else {
+            0
+        }
+        return poolNavState.aggregateFundingValue,
+            poolNavState.aggregateNav,
+            shortfall,
+            poolNavState.lastNavSnapshotTimestamp,
+            isNavFresh(poolNavState.lastNavSnapshotTimestamp),
+            true
+    }
+
+    pub fn getNextReceivableId() -> U256 {
+        return nextReceivableId
+    }
+
+    pub fn isReceivableRegistered(receivableId: U256) -> Bool {
+        return receivables.contains!(receivableId)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setPoolFactory(newPoolFactoryId: ByteVec) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasAdmin(caller), ErrorCodes.Unauthorized)
+        assert!(newPoolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+
+        let oldPoolFactoryId = poolFactoryId
+        poolFactoryId = newPoolFactoryId
+
+        emit PoolFactoryUpdated(oldPoolFactoryId, newPoolFactoryId)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setNavUpdater(newNavUpdater: Address) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasAdmin(caller), ErrorCodes.Unauthorized)
+        assert!(newNavUpdater != nullContractAddress!(), ErrorCodes.InvalidNavUpdater)
+
+        let oldNavUpdater = navUpdater
+        navUpdater = newNavUpdater
+
+        emit NavUpdaterUpdated(oldNavUpdater, newNavUpdater)
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
+    pub fn mintReceivable(
+        fundingValue: U256,
+        maturityTimestamp: U256,
+        defaultPropensity: U256,
+        bindingCommitment: ByteVec,
+        metadataRef: ByteVec
+    ) -> U256 {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasOriginator(caller), ErrorCodes.Unauthorized)
+        assert!(fundingValue > 0, ErrorCodes.InvalidFundingValue)
+        assert!(maturityTimestamp > blockTimeStamp!(), ErrorCodes.InvalidMaturityTimestamp)
+        assert!(
+            defaultPropensity <= RECEIVABLE_V2_MAX_DEFAULT_PROPENSITY,
+            ErrorCodes.InvalidDefaultPropensity
+        )
+        assert!(isOptionalBytes32(bindingCommitment), ErrorCodes.InvalidBindingCommitment)
+        assert!(isOptionalBytes32(metadataRef), ErrorCodes.InvalidMetadataRef)
+
+        let receivableId = nextReceivableId
+        nextReceivableId = nextReceivableId + 1
+
+        let receivable = ReceivableV2 {
+            owner: caller,
+            fundingValue,
+            boundPoolId: 0,
+            status: ReceivableStatus.Active,
+            maturityTimestamp,
+            defaultPropensity,
+            bindingCommitment,
+            bindingHash: b``,
+            metadataRef,
+            currentNav: 0,
+            lastNavUpdateTimestamp: 0,
+            navInitialized: false
+        }
+        receivables.insert!(caller, receivableId, receivable)
+
+        emit ReceivableMinted(
+            receivableId,
+            caller,
+            fundingValue,
+            maturityTimestamp,
+            defaultPropensity,
+            bindingCommitment,
+            metadataRef
+        )
+
+        return receivableId
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
+    pub fn createReceivable(receivableId: U256, owner: Address, fundingValue: U256) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        let authorized = accessController.hasAdmin(caller) || accessController.hasOperator(caller)
+        assert!(authorized, ErrorCodes.Unauthorized)
+        assert!(owner != nullContractAddress!(), ErrorCodes.InvalidOwner)
+        assert!(fundingValue > 0, ErrorCodes.InvalidFundingValue)
+        assert!(!receivables.contains!(receivableId), ErrorCodes.DuplicateReceivable)
+
+        let receivable = ReceivableV2 {
+            owner,
+            fundingValue,
+            boundPoolId: 0,
+            status: ReceivableStatus.Active,
+            maturityTimestamp: 0,
+            defaultPropensity: 0,
+            bindingCommitment: b``,
+            bindingHash: b``,
+            metadataRef: b``,
+            currentNav: 0,
+            lastNavUpdateTimestamp: 0,
+            navInitialized: false
+        }
+        receivables.insert!(caller, receivableId, receivable)
+        syncNextReceivableId(receivableId)
+
+        emit ReceivableCreated(receivableId, owner, fundingValue)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn updateReceivableNav(receivableId: U256, nav: U256, navTimestamp: U256) -> () {
+        assertNotPaused()
+        assertNavUpdater()
+        assert!(receivables.contains!(receivableId), ErrorCodes.MissingReceivable)
+        assert!(navTimestamp > 0 && navTimestamp <= blockTimeStamp!(), ErrorCodes.InvalidNavTimestamp)
+
+        let mut receivable = receivables[receivableId]
+        assert!(receivable.boundPoolId == 0, ErrorCodes.BoundReceivable)
+        if (receivable.navInitialized) {
+            assert!(navTimestamp >= receivable.lastNavUpdateTimestamp, ErrorCodes.InvalidNavTimestamp)
+        }
+
+        receivable.currentNav = nav
+        receivable.lastNavUpdateTimestamp = navTimestamp
+        receivable.navInitialized = true
+        receivables[receivableId] = receivable
+
+        emit ReceivableNavUpdated(receivableId, nav, navTimestamp)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn updatePoolNavSnapshot(
+        poolId: U256,
+        receivableIdsData: ByteVec,
+        navsData: ByteVec,
+        count: U256,
+        snapshotTimestamp: U256
+    ) -> () {
+        assertNotPaused()
+        assertNavUpdater()
+        assert!(poolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+        let poolAddress = getPoolFactory().getPool(poolId)
+        assert!(poolAddress != nullContractAddress!(), ErrorCodes.PoolNotFound)
+        assert!(count > 0, ErrorCodes.SnapshotCountMismatch)
+        assert!(poolBoundReceivableCounts.contains!(poolId), ErrorCodes.SnapshotCountMismatch)
+        assert!(count == poolBoundReceivableCounts[poolId], ErrorCodes.SnapshotCountMismatch)
+        assert!(
+            size!(receivableIdsData) == count * RECEIVABLE_V2_ID_ENCODED_SIZE,
+            ErrorCodes.InvalidSnapshotEncoding
+        )
+        assert!(
+            size!(navsData) == count * RECEIVABLE_V2_ID_ENCODED_SIZE,
+            ErrorCodes.InvalidSnapshotEncoding
+        )
+        assert!(
+            snapshotTimestamp > 0 && snapshotTimestamp <= blockTimeStamp!(),
+            ErrorCodes.InvalidNavTimestamp
+        )
+
+        if (poolNavStates.contains!(poolId)) {
+            assert!(
+                snapshotTimestamp >= poolNavStates[poolId].lastNavSnapshotTimestamp,
+                ErrorCodes.InvalidNavTimestamp
+            )
+        }
+
+        let mut aggregateFundingValue = 0
+        let mut aggregateNav = 0
+        for (let mut index = 0; index < count; index = index + 1) {
+            let providedReceivableId = decodeU256(receivableIdsData, index)
+            let expectedKey = encodePoolReceivableIndexKey(poolId, index)
+            assert!(poolReceivableIds.contains!(expectedKey), ErrorCodes.InvalidSnapshotOrder)
+            let expectedReceivableId = poolReceivableIds[expectedKey]
+            assert!(providedReceivableId == expectedReceivableId, ErrorCodes.InvalidSnapshotOrder)
+            assert!(receivables.contains!(providedReceivableId), ErrorCodes.MissingReceivable)
+
+            let mut receivable = receivables[providedReceivableId]
+            assert!(receivable.boundPoolId == poolId, ErrorCodes.InvalidSnapshotOrder)
+
+            let nav = decodeU256(navsData, index)
+            receivable.currentNav = nav
+            receivable.lastNavUpdateTimestamp = snapshotTimestamp
+            receivable.navInitialized = true
+            receivables[providedReceivableId] = receivable
+
+            aggregateFundingValue = aggregateFundingValue + receivable.fundingValue
+            aggregateNav = aggregateNav + nav
+            emit ReceivableNavUpdated(providedReceivableId, nav, snapshotTimestamp)
+        }
+
+        assert!(poolNavStates.contains!(poolId), ErrorCodes.PoolNotFound)
+        let poolNavState = PoolNavStateV2 {
+            aggregateFundingValue,
+            aggregateNav,
+            lastNavSnapshotTimestamp: snapshotTimestamp
+        }
+        poolNavStates[poolId] = poolNavState
+        let shortfall = if (aggregateFundingValue > aggregateNav) aggregateFundingValue - aggregateNav else 0
+        emit PoolNavSnapshotUpdated(poolId, aggregateFundingValue, aggregateNav, shortfall, snapshotTimestamp)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setReceivableStatus(receivableId: U256, newStatus: U256) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(
+            accessController.hasAdmin(caller) || accessController.hasOperator(caller),
+            ErrorCodes.Unauthorized
+        )
+        let validStatus = newStatus == ReceivableStatus.Active ||
+            newStatus == ReceivableStatus.Defaulted ||
+            newStatus == ReceivableStatus.Settled
+        assert!(validStatus, ErrorCodes.InvalidStatus)
+        assert!(receivables.contains!(receivableId), ErrorCodes.MissingReceivable)
+
+        let mut receivable = receivables[receivableId]
+        let oldStatus = receivable.status
+        receivable.status = newStatus
+        receivables[receivableId] = receivable
+
+        emit ReceivableStatusUpdated(receivableId, oldStatus, newStatus)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn markReceivableDefaulted(receivableId: U256) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasOperator(caller), ErrorCodes.Unauthorized)
+        assert!(receivables.contains!(receivableId), ErrorCodes.MissingReceivable)
+
+        let mut receivable = receivables[receivableId]
+        assert!(receivable.status != ReceivableStatus.Defaulted, ErrorCodes.InvalidStatus)
+
+        let oldStatus = receivable.status
+        receivable.status = ReceivableStatus.Defaulted
+        receivables[receivableId] = receivable
+
+        emit ReceivableStatusUpdated(receivableId, oldStatus, ReceivableStatus.Defaulted)
+        emit ReceivableDefaulted(receivableId)
+    }
+
+    @using(updateFields = true, assetsInContract = enforced, checkExternalCaller = false)
+    pub fn burnReceivable(receivableId: U256) -> () {
+        assertNotPaused()
+        assert!(receivables.contains!(receivableId), ErrorCodes.MissingReceivable)
+
+        let externalCaller = externalCallerAddress!()
+        let immediateCaller = callerAddress!()
+        let receivable = receivables[receivableId]
+        let authorized = accessController.hasOperator(externalCaller) ||
+            (poolFactoryId != b`` && getPoolFactory().isValidPool(immediateCaller))
+        assert!(authorized, ErrorCodes.Unauthorized)
+        assert!(receivable.boundPoolId == 0, ErrorCodes.BoundReceivable)
+
+        let refundAddress = if (isAssetAddress!(externalCaller)) externalCaller else receivable.owner
+        receivables.remove!(refundAddress, receivableId)
+        emit ReceivableBurned(receivableId, immediateCaller)
+    }
+
+    @using(preapprovedAssets = true, checkExternalCaller = false)
+    pub fn bindReceivableToPoolWithHash(
+        receivableId: U256,
+        poolId: U256,
+        originator: Address,
+        bindingHash: ByteVec
+    ) -> U256 {
+        assertNotPaused()
+        assert!(poolFactoryId != b``, ErrorCodes.InvalidPoolFactory)
+        assert!(originator != nullContractAddress!(), ErrorCodes.NotOriginator)
+        assert!(receivables.contains!(receivableId), ErrorCodes.MissingReceivable)
+        assert!(isNonZeroBytes32(bindingHash), ErrorCodes.InvalidBindingHash)
+
+        let poolAddress = getPoolFactory().getPool(poolId)
+        assert!(poolAddress != nullContractAddress!(), ErrorCodes.PoolNotFound)
+        assert!(getPoolFactory().isValidPool(poolAddress), ErrorCodes.PoolNotFound)
+
+        let immediateCaller = callerAddress!()
+        let externalCaller = externalCallerAddress!()
+        if (isCalledFromTxScript!()) {
+            assert!(externalCaller == originator, ErrorCodes.NotOriginator)
+        } else {
+            let calledByPool = immediateCaller == poolAddress || externalCaller == poolAddress
+            let calledByOriginator = immediateCaller == originator || externalCaller == originator
+            assert!(calledByPool || calledByOriginator, ErrorCodes.InvalidCaller)
+        }
+
+        let poolOriginator = getPoolLifecycle(poolAddress).getOriginator()
+        assert!(poolOriginator == originator, ErrorCodes.PoolOriginatorMismatch)
+
+        let mut receivable = receivables[receivableId]
+        assert!(receivable.owner == originator, ErrorCodes.InvalidOwner)
+        assert!(receivable.status == ReceivableStatus.Active, ErrorCodes.InactiveReceivable)
+        assert!(receivable.navInitialized, ErrorCodes.NavNotInitialized)
+        assert!(isNavFresh(receivable.lastNavUpdateTimestamp), ErrorCodes.StaleNav)
+
+        let hasCommitment = isNonZeroBytes32(receivable.bindingCommitment)
+        if (receivable.boundPoolId == 0) {
+            if (hasCommitment) {
+                assert!(bindingHash == receivable.bindingCommitment, ErrorCodes.InvalidBindingCommitment)
+            }
+
+            receivable.boundPoolId = poolId
+            receivable.bindingHash = bindingHash
+            receivables[receivableId] = receivable
+
+            let count = if (poolBoundReceivableCounts.contains!(poolId)) poolBoundReceivableCounts[poolId] else 0
+            let indexKey = encodePoolReceivableIndexKey(poolId, count)
+            poolReceivableIds.insert!(callerAddress!(), indexKey, receivableId)
+            if (poolBoundReceivableCounts.contains!(poolId)) {
+                poolBoundReceivableCounts[poolId] = count + 1
+            } else {
+                poolBoundReceivableCounts.insert!(callerAddress!(), poolId, 1)
+            }
+
+            if (!poolNavStates.contains!(poolId)) {
+                let poolNavState = PoolNavStateV2 {
+                    aggregateFundingValue: receivable.fundingValue,
+                    aggregateNav: receivable.currentNav,
+                    lastNavSnapshotTimestamp: receivable.lastNavUpdateTimestamp
+                }
+                poolNavStates.insert!(callerAddress!(), poolId, poolNavState)
+            } else {
+                let mut poolNavState = poolNavStates[poolId]
+                poolNavState.aggregateFundingValue = poolNavState.aggregateFundingValue + receivable.fundingValue
+                poolNavState.aggregateNav = poolNavState.aggregateNav + receivable.currentNav
+                if (
+                    poolNavState.lastNavSnapshotTimestamp == 0 ||
+                    receivable.lastNavUpdateTimestamp < poolNavState.lastNavSnapshotTimestamp
+                ) {
+                    poolNavState.lastNavSnapshotTimestamp = receivable.lastNavUpdateTimestamp
+                }
+                poolNavStates[poolId] = poolNavState
+            }
+        } else {
+            assert!(receivable.boundPoolId == poolId, ErrorCodes.AlreadyBound)
+            let matchesExistingHash = bindingHash == receivable.bindingHash
+            let matchesCommitment = hasCommitment && bindingHash == receivable.bindingCommitment
+            assert!(matchesExistingHash || matchesCommitment, ErrorCodes.AlreadyBound)
+
+            receivable.bindingHash = bindingHash
+            receivables[receivableId] = receivable
+        }
+
+        emit ReceivableBound(receivableId, poolId, originator, bindingHash)
+        return receivable.fundingValue
+    }
+
+    fn getPoolFactory() -> IPoolFactoryV2Like {
+        return IPoolFactoryV2Like(poolFactoryId)
+    }
+
+    fn getPoolLifecycle(poolAddress: Address) -> IPoolLifecycleV2Like {
+        return IPoolLifecycleV2Like(addressToContractId!(poolAddress))
+    }
+
+    fn assertNotPaused() -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+    }
+
+    fn assertNavUpdater() -> () {
+        let caller = externalCallerAddress!()
+        assert!(navUpdater != nullContractAddress!() && caller == navUpdater, ErrorCodes.Unauthorized)
+    }
+
+    fn isOptionalBytes32(value: ByteVec) -> Bool {
+        let valueSize = size!(value)
+        return valueSize == 0 || valueSize == RECEIVABLE_V2_BYTES32_SIZE
+    }
+
+    fn isNonZeroBytes32(value: ByteVec) -> Bool {
+        return size!(value) == RECEIVABLE_V2_BYTES32_SIZE && value != zeros!(RECEIVABLE_V2_BYTES32_SIZE)
+    }
+
+    fn isNavFresh(lastNavUpdateTimestamp: U256) -> Bool {
+        return lastNavUpdateTimestamp > 0 &&
+            blockTimeStamp!() <= lastNavUpdateTimestamp + RECEIVABLE_V2_NAV_FRESHNESS_WINDOW
+    }
+
+    @using(updateFields = true)
+    fn syncNextReceivableId(receivableId: U256) -> () {
+        let nextLegacyId = receivableId + 1
+        if (nextLegacyId > nextReceivableId) {
+            nextReceivableId = nextLegacyId
+        }
+    }
+    fn encodePoolReceivableIndexKey(poolId: U256, index: U256) -> ByteVec {
+        return u256To32Byte!(poolId) ++ u256To32Byte!(index)
+    }
+
+    fn decodeU256(encodedValues: ByteVec, index: U256) -> U256 {
+        let offset = index * RECEIVABLE_V2_ID_ENCODED_SIZE
+        return u256From32Byte!(
+            byteVecSlice!(encodedValues, offset, offset + RECEIVABLE_V2_ID_ENCODED_SIZE)
+        )
+    }
+}

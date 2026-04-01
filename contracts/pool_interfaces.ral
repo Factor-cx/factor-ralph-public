@@ -1,0 +1,77 @@
+@using(methodSelector = true)
+Interface IReceivableRegistryV2Like {
+    pub fn getReceivable(receivableId: U256) -> (Address, U256, U256, U256, Bool)
+
+    pub fn getReceivableDetails(
+        receivableId: U256
+    ) -> (Address, U256, U256, U256, U256, U256, ByteVec, ByteVec, ByteVec, U256, U256, Bool, Bool)
+
+    pub fn getPoolNavState(poolId: U256) -> (U256, U256, U256, U256, Bool, Bool)
+
+    @using(preapprovedAssets = true)
+    pub fn bindReceivableToPoolWithHash(
+        receivableId: U256,
+        poolId: U256,
+        originator: Address,
+        bindingHash: ByteVec
+    ) -> U256
+}
+
+@using(methodSelector = true)
+Interface IStakingVaultV2Like {
+    pub fn getRemainingStake(poolId: U256) -> U256
+
+    @using(preapprovedAssets = true)
+    pub fn lockStake(poolId: U256, originator: Address, amount: U256) -> ()
+
+    @using(preapprovedAssets = true)
+    pub fn topUpStake(poolId: U256, originator: Address, amount: U256) -> ()
+
+    @using(preapprovedAssets = true)
+    pub fn registerPoolVault(poolId: U256, vault: Address) -> ()
+
+    @using(assetsInContract = true)
+    pub fn slashToPool(poolId: U256, amount: U256) -> ()
+
+    @using(assetsInContract = true)
+    pub fn slashTo(poolId: U256, amount: U256, recipient: Address) -> ()
+
+    @using(assetsInContract = true)
+    pub fn slashForWithdrawal(
+        poolId: U256,
+        userAmount: U256,
+        userRecipient: Address,
+        feeAmount: U256,
+        feeRecipient: Address
+    ) -> ()
+
+    @using(assetsInContract = true)
+    pub fn unlock(poolId: U256) -> ()
+}
+
+@using(methodSelector = true)
+Interface IPoolFactoryV2Like {
+    pub fn getPool(poolId: U256) -> Address
+
+    pub fn getNextPoolId() -> U256
+
+    pub fn isValidPool(poolAddress: Address) -> Bool
+}
+
+@using(methodSelector = true)
+Interface IPoolLifecycleV2Like {
+    pub fn getOriginator() -> Address
+
+    pub fn getReceivableCount() -> U256
+}
+
+@using(methodSelector = true)
+Interface IPoolTemplateV2Like {
+    pub fn getOriginator() -> Address
+
+    @using(preapprovedAssets = true)
+    pub fn postNavCureReserve(amount: U256) -> ()
+
+    @using(updateFields = true)
+    pub fn syncNavCompliance(refresh: Bool) -> U256
+}

@@ -1,0 +1,147 @@
+const V2_FACTORY_BPS_DENOMINATOR = 10000
+const V2_FACTORY_LIFECYCLE_ACTIVE = 0
+
+Contract PoolFactoryV2(
+    accessController: AccessController,
+    stablecoinRegistry: StablecoinRegistry,
+    originatorRegistry: OriginatorRegistry,
+    receivableRegistryId: ByteVec,
+    stakingVaultId: ByteVec,
+    poolTemplateId: ByteVec,
+    stakeTokenId: ByteVec,
+    mut nextPoolId: U256
+) implements IPoolFactoryV2Like {
+    mapping[U256, Address] pools
+    mapping[Address, Bool] validPools
+
+    event PoolCreated(
+        poolId: U256,
+        vault: Address,
+        originator: Address,
+        stablecoinTokenId: ByteVec,
+        fixedAPYBps: U256,
+        epochLengthSeconds: U256,
+        totalCapacity: U256,
+        receivableCount: U256
+    )
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        Unauthorized = 1
+        InvalidOriginator = 2
+        OriginatorNotApproved = 3
+        StablecoinNotApproved = 4
+        InvalidFixedAPY = 5
+        InvalidEpochLength = 6
+        InvalidCapacity = 7
+        InvalidReceivableCount = 8
+        InvalidTemplate = 9
+    }
+
+    pub fn getPool(poolId: U256) -> Address {
+        if (!pools.contains!(poolId)) {
+            return nullContractAddress!()
+        }
+
+        return pools[poolId]
+    }
+
+    pub fn getNextPoolId() -> U256 {
+        return nextPoolId
+    }
+
+    pub fn isValidPool(poolAddress: Address) -> Bool {
+        return validPools.contains!(poolAddress)
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
+    pub fn createPool(
+        stablecoinTokenId: ByteVec,
+        originator: Address,
+        fixedAPYBps: U256,
+        expectedDefaultRateBps: U256,
+        epochLengthSeconds: U256,
+        name: ByteVec,
+        symbol: ByteVec,
+        treasury: Address,
+        initialCapacity: U256,
+        initialReceivableCount: U256
+    ) -> (U256, Address) {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(originator != nullContractAddress!(), ErrorCodes.InvalidOriginator)
+        assert!(caller == originator, ErrorCodes.Unauthorized)
+        assert!(accessController.hasOriginator(caller), ErrorCodes.Unauthorized)
+        assert!(originatorRegistry.isOriginator(originator), ErrorCodes.OriginatorNotApproved)
+        assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), ErrorCodes.StablecoinNotApproved)
+        assert!(fixedAPYBps <= V2_FACTORY_BPS_DENOMINATOR, ErrorCodes.InvalidFixedAPY)
+        assert!(epochLengthSeconds > 0, ErrorCodes.InvalidEpochLength)
+        assert!(initialCapacity > 0, ErrorCodes.InvalidCapacity)
+        assert!(initialReceivableCount > 0, ErrorCodes.InvalidReceivableCount)
+        assert!(poolTemplateId != b``, ErrorCodes.InvalidTemplate)
+
+        let poolId = nextPoolId
+        nextPoolId = nextPoolId + 1
+
+        let epochStartTimestamp = blockTimeStamp!()
+        let (encodedImmFields, encodedMutFields) = PoolTemplateV2.encodeFields!(
+            accessController,
+            receivableRegistryId,
+            stakingVaultId,
+            stablecoinTokenId,
+            stakeTokenId,
+            poolId,
+            originator,
+            fixedAPYBps,
+            expectedDefaultRateBps,
+            epochLengthSeconds,
+            epochStartTimestamp,
+            name,
+            symbol,
+            initialCapacity,
+            initialCapacity,
+            0,
+            0,
+            0,
+            treasury,
+            initialReceivableCount,
+            0,
+            false,
+            V2_FACTORY_LIFECYCLE_ACTIVE,
+            0,
+            0,
+            0,
+            0,
+            false,
+            0
+        )
+
+        let poolContractId = copyCreateContract!{originator -> ALPH: minimalContractDeposit!()}(
+            poolTemplateId,
+            encodedImmFields,
+            encodedMutFields
+        )
+        let poolAddress = contractIdToAddress!(poolContractId)
+
+        pools.insert!(caller, poolId, poolAddress)
+        validPools.insert!(caller, poolAddress, true)
+
+        emit PoolCreated(
+            poolId,
+            poolAddress,
+            originator,
+            stablecoinTokenId,
+            fixedAPYBps,
+            epochLengthSeconds,
+            initialCapacity,
+            initialReceivableCount
+        )
+
+        return poolId, poolAddress
+    }
+
+    fn assertNotPaused() -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+    }
+}

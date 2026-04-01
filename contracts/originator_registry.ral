@@ -1,0 +1,45 @@
+Contract OriginatorRegistry(accessController: AccessController) {
+    mapping[Address, Bool] originators
+
+    event OriginatorAdded(originator: Address)
+    event OriginatorRemoved(originator: Address)
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        NotOperator = 1
+        DuplicateOriginator = 2
+        OriginatorNotRegistered = 3
+    }
+
+    pub fn isOriginator(originator: Address) -> Bool {
+        return originators.contains!(originator)
+    }
+
+    @using(updateFields = true)
+    pub fn addOriginator(originator: Address) -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+        checkCaller!(
+            accessController.hasOperator(externalCallerAddress!()),
+            ErrorCodes.NotOperator
+        )
+        assert!(!originators.contains!(originator), ErrorCodes.DuplicateOriginator)
+
+        originators.insert!(originator, true)
+
+        emit OriginatorAdded(originator)
+    }
+
+    @using(updateFields = true)
+    pub fn removeOriginator(originator: Address) -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+        checkCaller!(
+            accessController.hasOperator(externalCallerAddress!()),
+            ErrorCodes.NotOperator
+        )
+        assert!(originators.contains!(originator), ErrorCodes.OriginatorNotRegistered)
+
+        originators.remove!(originator)
+
+        emit OriginatorRemoved(originator)
+    }
+}

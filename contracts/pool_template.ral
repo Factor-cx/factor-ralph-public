@@ -1,0 +1,977 @@
+const V2_BPS_DENOMINATOR = 10000
+const V2_SECONDS_PER_YEAR = 31536000
+const V2_MILLIS_PER_SECOND = 1000
+const V2_MIN_EXPECTED_DEFAULT_RATE_BPS = 500
+const V2_POOL_RECEIVABLE_ID_ENCODED_SIZE = 32
+const V2_NAV_CURE_WINDOW = 172800000
+
+struct WithdrawRequestV2 {
+    mut user: Address,
+    mut shares: U256,
+    mut principalAtRequest: U256,
+    mut requestTimestamp: U256,
+    mut epochIndex: U256,
+    mut processed: Bool
+}
+
+Contract PoolTemplateV2(
+    accessController: AccessController,
+    receivableRegistryId: ByteVec,
+    stakingVaultId: ByteVec,
+    stablecoinTokenId: ByteVec,
+    stakeTokenId: ByteVec,
+    poolId: U256,
+    originator: Address,
+    fixedAPYBps: U256,
+    expectedDefaultRateBps: U256,
+    epochLengthSeconds: U256,
+    epochStartTimestamp: U256,
+    name: ByteVec,
+    symbol: ByteVec,
+    mut totalCapacity: U256,
+    mut totalPrincipalExposure: U256,
+    mut totalShares: U256,
+    mut nextRequestId: U256,
+    mut yieldFeeBps: U256,
+    mut treasury: Address,
+    mut receivableCount: U256,
+    mut liquidAssets: U256,
+    mut executionLocked: Bool,
+    mut lifecycleState: U256,
+    mut pendingWithdrawRequestCount: U256,
+    mut navCureReserve: U256,
+    mut lastProcessedNavSnapshotTimestamp: U256,
+    mut navCureDeadlineTimestamp: U256,
+    mut navComplianceFrozen: Bool,
+    mut lastNavReserveReleaseEpoch: U256
+) extends ExecutionGuard(executionLocked) implements IPoolTemplateV2Like {
+    mapping[Address, U256] shareBalances
+    mapping[U256, WithdrawRequestV2] withdrawRequests
+    mapping[Address, U256] requestCountByUser
+    mapping[U256, U256] requestCountByEpoch
+    mapping[ByteVec, U256] requestIdsByUser
+    mapping[ByteVec, U256] requestIdsByEpoch
+
+    event Deposited(caller: Address, receiver: Address, assets: U256, shares: U256)
+    event SharesTransferred(from: Address, to: Address, shares: U256)
+    event Repaid(poolId: U256, amount: U256, totalAssets: U256)
+    event WithdrawRequested(
+        poolId: U256,
+        requestId: U256,
+        user: Address,
+        shares: U256,
+        epochIndex: U256
+    )
+    event EpochWithdrawalProcessed(poolId: U256, requestId: U256, user: Address, amount: U256)
+    event ReceivableAdded(poolId: U256, receivableId: U256, fundingValue: U256, totalCapacity: U256)
+    event YieldFeeCollected(poolId: U256, requestId: U256, interestAmount: U256, feeAmount: U256)
+    event YieldFeeUpdated(oldYieldFeeBps: U256, newYieldFeeBps: U256)
+    event TreasuryUpdated(oldTreasury: Address, newTreasury: Address)
+    event CloseoutStarted(poolId: U256, actor: Address)
+    event CloseoutFinalized(poolId: U256, actor: Address, sweptAssets: U256)
+    event NavCureReservePosted(poolId: U256, actor: Address, amount: U256, totalReserve: U256)
+    event NavCureReserveWithdrawn(poolId: U256, actor: Address, amount: U256, totalReserve: U256)
+
+    const MAX_YIELD_FEE_BPS = 1000
+
+    enum LifecycleState {
+        Active = 0
+        Closeout = 1
+        Closed = 2
+    }
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        InvalidAssets = 1
+        InvalidShares = 2
+        InvalidRecipient = 3
+        MaxDepositExceeded = 4
+        InsufficientShares = 5
+        WithdrawRequestNotFound = 6
+        EpochNotEnded = 7
+        NotRequestOwner = 8
+        InsufficientLiquidity = 9
+        NotOriginator = 10
+        Unauthorized = 11
+        YieldFeeTooHigh = 12
+        ExecutionLocked = 13
+        InvalidLifecycleState = 14
+        PendingWithdrawalsRemaining = 15
+        PrincipalExposureRemaining = 16
+        SharesRemaining = 17
+        InvalidReceivableCount = 18
+        InvalidReceivableEncoding = 19
+        WithdrawRequestAlreadyProcessed = 20
+        StaleNav = 21
+        NavCoverageShortfall = 22
+        NavComplianceFrozen = 23
+        InvalidNavReserveAmount = 24
+        NavReserveReleaseUnavailable = 25
+    }
+
+    pub fn totalAssets() -> U256 {
+        return liquidAssets
+    }
+
+    pub fn getOriginator() -> Address {
+        return originator
+    }
+
+    pub fn getLifecycleState() -> U256 {
+        return lifecycleState
+    }
+
+    pub fn getReceivableCount() -> U256 {
+        return receivableCount
+    }
+
+    pub fn getShareBalance(account: Address) -> U256 {
+        if (!shareBalances.contains!(account)) {
+            return 0
+        }
+
+        return shareBalances[account]
+    }
+
+    pub fn getWithdrawRequest(
+        requestId: U256
+    ) -> (Address, U256, U256, U256, U256, Bool, Bool) {
+        if (!withdrawRequests.contains!(requestId)) {
+            return nullContractAddress!(), 0, 0, 0, 0, false, false
+        }
+
+        let request = withdrawRequests[requestId]
+        return request.user,
+            request.shares,
+            request.principalAtRequest,
+            request.requestTimestamp,
+            request.epochIndex,
+            request.processed,
+            true
+    }
+
+    pub fn getRequestCountByUser(user: Address) -> U256 {
+        if (!requestCountByUser.contains!(user)) {
+            return 0
+        }
+
+        return requestCountByUser[user]
+    }
+
+    pub fn getRequestCountForEpoch(epochIndex: U256) -> U256 {
+        if (!requestCountByEpoch.contains!(epochIndex)) {
+            return 0
+        }
+
+        return requestCountByEpoch[epochIndex]
+    }
+
+    pub fn getRequestIdByUserAt(user: Address, index: U256) -> (U256, Bool) {
+        let requestKey = encodeUserRequestIndexKey(user, index)
+        if (!requestIdsByUser.contains!(requestKey)) {
+            return 0, false
+        }
+
+        return requestIdsByUser[requestKey], true
+    }
+
+    pub fn getRequestIdForEpochAt(epochIndex: U256, index: U256) -> (U256, Bool) {
+        let requestKey = encodeEpochRequestIndexKey(epochIndex, index)
+        if (!requestIdsByEpoch.contains!(requestKey)) {
+            return 0, false
+        }
+
+        return requestIdsByEpoch[requestKey], true
+    }
+
+    pub fn getCurrentEpochIndex() -> U256 {
+        if (epochLengthSeconds == 0) {
+            return 0
+        }
+
+        return (blockTimeStamp!() - epochStartTimestamp) / (epochLengthSeconds * V2_MILLIS_PER_SECOND)
+    }
+
+    pub fn getCurrentEpochEnd() -> U256 {
+        return getEpochEndTimestamp(getCurrentEpochIndex())
+    }
+
+    pub fn getTotalCapacity() -> U256 {
+        return totalCapacity
+    }
+
+    pub fn getName() -> ByteVec {
+        return name
+    }
+
+    pub fn getSymbol() -> ByteVec {
+        return symbol
+    }
+
+    pub fn getAdjustedDefaultRateBps() -> U256 {
+        return normalizeExpectedDefaultRateBps(expectedDefaultRateBps)
+    }
+
+    pub fn getRequiredStake() -> U256 {
+        return computeRequiredStakeForExposure(totalPrincipalExposure)
+    }
+
+    pub fn getNavCureReserve() -> U256 {
+        return navCureReserve
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn getStakeShortfall() -> U256 {
+        let totalRequiredStake = getTotalRequiredStake()
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+
+        if (currentStake >= totalRequiredStake) {
+            return 0
+        }
+
+        return totalRequiredStake - currentStake
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn getNavShortfall() -> U256 {
+        let (shortfall, ignoredSnapshotTimestamp, ignoredNavFresh) = getCurrentPoolShortfall()
+        touchU256(ignoredSnapshotTimestamp)
+        touchBool(ignoredNavFresh)
+        return shortfall
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn getNavCoverageGap() -> U256 {
+        let (shortfall, ignoredSnapshotTimestamp, ignoredNavFresh) = getCurrentPoolShortfall()
+        touchU256(ignoredSnapshotTimestamp)
+        touchBool(ignoredNavFresh)
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let baseRequiredStake = getRequiredStake()
+        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        return computeCoverageGap(shortfall, stakeBuffer)
+    }
+
+    pub fn getNavCureDeadline() -> U256 {
+        return navCureDeadlineTimestamp
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn isNavSnapshotFresh() -> Bool {
+        let (ignoredShortfall, ignoredSnapshotTimestamp, navFresh) = getCurrentPoolShortfall()
+        touchU256(ignoredShortfall)
+        touchU256(ignoredSnapshotTimestamp)
+        return navFresh
+    }
+
+    pub fn isNavComplianceFrozen() -> Bool {
+        return navComplianceFrozen
+    }
+
+    pub fn convertToShares(assets: U256) -> U256 {
+        if (assets == 0) {
+            return 0
+        }
+
+        if (totalShares == 0 || liquidAssets == 0) {
+            return assets
+        }
+
+        return assets * totalShares / liquidAssets
+    }
+
+    pub fn convertToAssets(shares: U256) -> U256 {
+        if (shares == 0) {
+            return 0
+        }
+
+        if (totalShares == 0 || liquidAssets == 0) {
+            return shares
+        }
+
+        return shares * liquidAssets / totalShares
+    }
+
+    pub fn previewProcessEpochWithdrawal(
+        requestId: U256
+    ) -> (U256, U256, U256, Bool) {
+        if (!withdrawRequests.contains!(requestId)) {
+            return 0, 0, 0, false
+        }
+
+        let request = withdrawRequests[requestId]
+        let processable = lifecycleState != LifecycleState.Closed &&
+            !request.processed &&
+            blockTimeStamp!() >= getEpochEndTimestamp(request.epochIndex)
+        let (payout, feeAmount, toUser) = computeEpochWithdrawalPayout(request)
+
+        return payout, feeAmount, toUser, processable
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, payToContractOnly = true, checkExternalCaller = false)
+    pub fn deposit(receiver: Address, assets: U256) -> U256 {
+        assertNotPaused()
+        assertActive()
+        assertRiskOperational()
+        assert!(receiver != nullContractAddress!(), ErrorCodes.InvalidRecipient)
+        assert!(assets > 0, ErrorCodes.InvalidAssets)
+
+        let maxDeposit = getMaxDeposit()
+        assert!(assets <= maxDeposit, ErrorCodes.MaxDepositExceeded)
+
+        let caller = callerAddress!()
+        let shares = convertToShares(assets)
+        assert!(shares > 0, ErrorCodes.InvalidShares)
+
+        transferTokenToSelf!(caller, stablecoinTokenId, assets)
+
+        liquidAssets = liquidAssets + assets
+        totalShares = totalShares + shares
+        if (shareBalances.contains!(receiver)) {
+            shareBalances[receiver] = shareBalances[receiver] + shares
+        } else {
+            shareBalances.insert!(caller, receiver, shares)
+        }
+
+        emit Deposited(caller, receiver, assets, shares)
+
+        return shares
+    }
+
+    @using(preapprovedAssets = true, checkExternalCaller = false)
+    pub fn transferShares(to: Address, shares: U256) -> () {
+        assertNotPaused()
+        assertActive()
+        assert!(to != nullContractAddress!(), ErrorCodes.InvalidRecipient)
+        assert!(shares > 0, ErrorCodes.InvalidShares)
+
+        let from = callerAddress!()
+        if (from == to) {
+            return
+        }
+
+        assert!(shareBalances.contains!(from), ErrorCodes.InsufficientShares)
+        let currentBalance = shareBalances[from]
+        assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
+
+        let remainingBalance = currentBalance - shares
+        if (remainingBalance == 0) {
+            shareBalances.remove!(from, from)
+        } else {
+            shareBalances[from] = remainingBalance
+        }
+
+        if (shareBalances.contains!(to)) {
+            shareBalances[to] = shareBalances[to] + shares
+        } else {
+            shareBalances.insert!(from, to, shares)
+        }
+
+        emit SharesTransferred(from, to, shares)
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
+    pub fn requestWithdrawAtEpochEnd(shares: U256) -> U256 {
+        assertNotPaused()
+        assertNotClosed()
+        assert!(shares > 0, ErrorCodes.InvalidShares)
+
+        let caller = callerAddress!()
+        let principalAtRequest = convertToAssets(shares)
+        assert!(shareBalances.contains!(caller), ErrorCodes.InsufficientShares)
+
+        let currentBalance = shareBalances[caller]
+        assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
+
+        let remainingBalance = currentBalance - shares
+        if (remainingBalance == 0) {
+            shareBalances.remove!(caller, caller)
+        } else {
+            shareBalances[caller] = remainingBalance
+        }
+
+        let requestId = nextRequestId
+        nextRequestId = nextRequestId + 1
+        let epochIndex = getCurrentEpochIndex()
+
+        let request = WithdrawRequestV2 {
+            user: caller,
+            shares,
+            principalAtRequest,
+            requestTimestamp: blockTimeStamp!(),
+            epochIndex,
+            processed: false
+        }
+        withdrawRequests.insert!(caller, requestId, request)
+
+        let userRequestIndex = getRequestCountByUser(caller)
+        requestIdsByUser.insert!(caller, encodeUserRequestIndexKey(caller, userRequestIndex), requestId)
+        if (requestCountByUser.contains!(caller)) {
+            requestCountByUser[caller] = userRequestIndex + 1
+        } else {
+            requestCountByUser.insert!(caller, caller, 1)
+        }
+
+        let epochRequestIndex = getRequestCountForEpoch(epochIndex)
+        requestIdsByEpoch.insert!(caller, encodeEpochRequestIndexKey(epochIndex, epochRequestIndex), requestId)
+        if (requestCountByEpoch.contains!(epochIndex)) {
+            requestCountByEpoch[epochIndex] = epochRequestIndex + 1
+        } else {
+            requestCountByEpoch.insert!(caller, epochIndex, 1)
+        }
+        pendingWithdrawRequestCount = pendingWithdrawRequestCount + 1
+
+        emit WithdrawRequested(poolId, requestId, caller, shares, request.epochIndex)
+
+        return requestId
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn processEpochWithdrawal(requestId: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+
+        let caller = callerAddress!()
+        let request = loadWithdrawRequest(requestId)
+        assert!(caller == request.user, ErrorCodes.NotRequestOwner)
+        assert!(!request.processed, ErrorCodes.WithdrawRequestAlreadyProcessed)
+        assert!(blockTimeStamp!() >= getEpochEndTimestamp(request.epochIndex), ErrorCodes.EpochNotEnded)
+
+        let (payout, feeAmount, toUser) = computeEpochWithdrawalPayout(request)
+        let userLiquidityFromPool = minValue(liquidAssets, toUser)
+        let userShortfall = toUser - userLiquidityFromPool
+        let stakeCanCoverStablecoin = stakeTokenId == stablecoinTokenId
+
+        let availableStakeForUser = if (stakeCanCoverStablecoin) {
+            getStakingVault().getRemainingStake(poolId)
+        } else {
+            0
+        }
+        let userLiquidityFromStake = minValue(userShortfall, availableStakeForUser)
+
+        assert!(
+            userLiquidityFromPool + userLiquidityFromStake >= toUser,
+            ErrorCodes.InsufficientLiquidity
+        )
+
+        let remainingPoolLiquidity = liquidAssets - userLiquidityFromPool
+        let availableStakeAfterUser = availableStakeForUser - userLiquidityFromStake
+        let feeLiquidityFromPool = minValue(remainingPoolLiquidity, feeAmount)
+        let feeShortfall = feeAmount - feeLiquidityFromPool
+        let feeLiquidityFromStake = minValue(feeShortfall, availableStakeAfterUser)
+        let collectedFee = feeLiquidityFromPool + feeLiquidityFromStake
+
+        totalShares = totalShares - request.shares
+        if (userLiquidityFromPool > 0) {
+            liquidAssets = liquidAssets - userLiquidityFromPool
+            transferTokenFromSelf!(request.user, stablecoinTokenId, userLiquidityFromPool)
+        }
+        if (feeLiquidityFromPool > 0) {
+            liquidAssets = liquidAssets - feeLiquidityFromPool
+            transferTokenFromSelf!(treasury, stablecoinTokenId, feeLiquidityFromPool)
+        }
+        if (userLiquidityFromStake > 0 || feeLiquidityFromStake > 0) {
+            getStakingVault().slashForWithdrawal(
+                poolId,
+                userLiquidityFromStake,
+                request.user,
+                feeLiquidityFromStake,
+                treasury
+            )
+        }
+        if (collectedFee > 0) {
+            emit YieldFeeCollected(
+                poolId,
+                requestId,
+                payout - request.principalAtRequest,
+                collectedFee
+            )
+        }
+
+        let mut processedRequest = request
+        processedRequest.processed = true
+        withdrawRequests[requestId] = processedRequest
+        pendingWithdrawRequestCount = pendingWithdrawRequestCount - 1
+        emit EpochWithdrawalProcessed(poolId, requestId, request.user, toUser)
+        exitCriticalSection()
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, payToContractOnly = true, checkExternalCaller = false)
+    pub fn repay(amount: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+
+        let caller = externalCallerAddress!()
+        assert!(caller == originator, ErrorCodes.NotOriginator)
+        assert!(amount > 0, ErrorCodes.InvalidAssets)
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+        transferTokenToSelf!(caller, stablecoinTokenId, amount)
+
+        liquidAssets = liquidAssets + amount
+        if (totalPrincipalExposure > 0) {
+            let principalReduction = minValue(amount, totalPrincipalExposure)
+            totalPrincipalExposure = totalPrincipalExposure - principalReduction
+        }
+
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let totalRequiredStake = getTotalRequiredStake()
+        if (currentStake < totalRequiredStake) {
+            let delta = totalRequiredStake - currentStake
+            getStakingVault().topUpStake{originator -> stakeTokenId: delta}(poolId, originator, delta)
+        }
+        let _ = syncNavComplianceInternal()
+
+        emit Repaid(poolId, amount, liquidAssets)
+        exitCriticalSection()
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, payToContractOnly = true, checkExternalCaller = false)
+    pub fn postNavCureReserve(amount: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+
+        let caller = externalCallerAddress!()
+        assert!(caller == originator, ErrorCodes.NotOriginator)
+        assert!(amount > 0, ErrorCodes.InvalidNavReserveAmount)
+
+        transferTokenToSelf!(caller, stablecoinTokenId, amount)
+        navCureReserve = navCureReserve + amount
+        lastNavReserveReleaseEpoch = getCurrentEpochIndex()
+        let _ = syncNavComplianceInternal()
+
+        emit NavCureReservePosted(poolId, caller, amount, navCureReserve)
+    }
+
+    @using(preapprovedAssets = true, payToContractOnly = false, checkExternalCaller = false)
+    pub fn topUpNavCoverageStake(amount: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+
+        let caller = externalCallerAddress!()
+        assert!(caller == originator, ErrorCodes.NotOriginator)
+        assert!(amount > 0, ErrorCodes.InvalidAssets)
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+        getStakingVault().topUpStake{caller -> stakeTokenId: amount}(poolId, originator, amount)
+        let _ = syncNavComplianceInternal()
+        exitCriticalSection()
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn withdrawExcessNavCureReserve(amount: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+
+        let caller = externalCallerAddress!()
+        assert!(caller == originator, ErrorCodes.NotOriginator)
+        assert!(amount > 0 && amount <= navCureReserve, ErrorCodes.InvalidNavReserveAmount)
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+        let (shortfall, ignoredCoverageGap, ignoredDeadline, navFresh, frozen) = syncNavComplianceInternal()
+        touchU256(ignoredCoverageGap)
+        touchU256(ignoredDeadline)
+        assert!(navFresh, ErrorCodes.StaleNav)
+        assert!(!frozen, ErrorCodes.NavComplianceFrozen)
+
+        let currentEpochIndex = getCurrentEpochIndex()
+        assert!(currentEpochIndex > lastNavReserveReleaseEpoch, ErrorCodes.NavReserveReleaseUnavailable)
+
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let baseRequiredStake = getRequiredStake()
+        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        let maxWithdrawable = computeWithdrawableNavReserve(shortfall, stakeBuffer)
+        assert!(amount <= maxWithdrawable, ErrorCodes.NavCoverageShortfall)
+
+        navCureReserve = navCureReserve - amount
+        lastNavReserveReleaseEpoch = currentEpochIndex
+        transferTokenFromSelf!(originator, stablecoinTokenId, amount)
+        let _ = syncNavComplianceInternal()
+
+        emit NavCureReserveWithdrawn(poolId, caller, amount, navCureReserve)
+        exitCriticalSection()
+    }
+
+    @using(preapprovedAssets = true, checkExternalCaller = false)
+    pub fn addReceivable(receivableId: U256, bindingHash: ByteVec) -> U256 {
+        assertCanAddReceivables()
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+
+        let fundingValue = getReceivableRegistry().bindReceivableToPoolWithHash{
+            originator -> ALPH: mapEntryDeposit!()
+        }(
+            receivableId,
+            poolId,
+            originator,
+            bindingHash
+        )
+        emit ReceivableAdded(poolId, receivableId, fundingValue, totalCapacity + fundingValue)
+        finalizeReceivableAddition(fundingValue, 1)
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let totalRequiredStake = getTotalRequiredStake()
+        if (currentStake < totalRequiredStake) {
+            let delta = totalRequiredStake - currentStake
+            getStakingVault().topUpStake{originator -> stakeTokenId: delta}(poolId, originator, delta)
+        }
+        assertRiskOperationalAfterMutation()
+        exitCriticalSection()
+
+        return fundingValue
+    }
+
+    @using(preapprovedAssets = true, checkExternalCaller = false)
+    pub fn addReceivables(
+        receivableIdsData: ByteVec,
+        receivableIdsCount: U256,
+        bindingHash: ByteVec
+    ) -> U256 {
+        assertCanAddReceivables()
+        assert!(receivableIdsCount > 0, ErrorCodes.InvalidReceivableCount)
+        assert!(
+            size!(receivableIdsData) == receivableIdsCount * V2_POOL_RECEIVABLE_ID_ENCODED_SIZE,
+            ErrorCodes.InvalidReceivableEncoding
+        )
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+
+        let mut totalFundingValue = 0
+        let mut runningTotalCapacity = totalCapacity
+        for (let mut index = 0; index < receivableIdsCount; index = index + 1) {
+            let receivableId = decodeReceivableId(receivableIdsData, index)
+            let fundingValue = getReceivableRegistry().bindReceivableToPoolWithHash{
+                originator -> ALPH: mapEntryDeposit!()
+            }(
+                receivableId,
+                poolId,
+                originator,
+                bindingHash
+            )
+            emit ReceivableAdded(poolId, receivableId, fundingValue, runningTotalCapacity + fundingValue)
+            totalFundingValue = totalFundingValue + fundingValue
+            runningTotalCapacity = runningTotalCapacity + fundingValue
+        }
+
+        finalizeReceivableAddition(totalFundingValue, receivableIdsCount)
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let totalRequiredStake = getTotalRequiredStake()
+        if (currentStake < totalRequiredStake) {
+            let delta = totalRequiredStake - currentStake
+            getStakingVault().topUpStake{originator -> stakeTokenId: delta}(poolId, originator, delta)
+        }
+        assertRiskOperationalAfterMutation()
+        exitCriticalSection()
+
+        return totalFundingValue
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn syncNavCompliance(refresh: Bool) -> U256 {
+        assert!(refresh || !refresh, ErrorCodes.Unauthorized)
+        assertNotPaused()
+        let (ignoredShortfall, coverageGap, ignoredDeadline, ignoredNavFresh, ignoredFrozen) = syncNavComplianceInternal()
+        touchU256(ignoredShortfall)
+        touchU256(ignoredDeadline)
+        touchBool(ignoredNavFresh)
+        touchBool(ignoredFrozen)
+        return coverageGap
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setYieldFee(newYieldFeeBps: U256) -> () {
+        assertNotPaused()
+        assertActive()
+
+        let caller = externalCallerAddress!()
+        assert!(
+            accessController.hasAdmin(caller) || accessController.hasOperator(caller),
+            ErrorCodes.Unauthorized
+        )
+        assert!(newYieldFeeBps <= MAX_YIELD_FEE_BPS, ErrorCodes.YieldFeeTooHigh)
+
+        let oldYieldFeeBps = yieldFeeBps
+        yieldFeeBps = newYieldFeeBps
+
+        emit YieldFeeUpdated(oldYieldFeeBps, newYieldFeeBps)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn setTreasury(newTreasury: Address) -> () {
+        assertNotPaused()
+
+        let caller = externalCallerAddress!()
+        assert!(accessController.hasAdmin(caller), ErrorCodes.Unauthorized)
+
+        let oldTreasury = treasury
+        treasury = newTreasury
+
+        emit TreasuryUpdated(oldTreasury, newTreasury)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn startCloseout() -> () {
+        assertNotPaused()
+        assertActive()
+
+        let caller = externalCallerAddress!()
+        assert!(
+            caller == originator || accessController.hasAdmin(caller),
+            ErrorCodes.Unauthorized
+        )
+
+        lifecycleState = LifecycleState.Closeout
+
+        emit CloseoutStarted(poolId, caller)
+    }
+
+    @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
+    pub fn finalizeCloseout() -> () {
+        assertNotPaused()
+        assert!(lifecycleState == LifecycleState.Closeout, ErrorCodes.InvalidLifecycleState)
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+        assertRiskOperational()
+
+        let caller = externalCallerAddress!()
+        assert!(
+            caller == originator || accessController.hasAdmin(caller),
+            ErrorCodes.Unauthorized
+        )
+        assert!(totalPrincipalExposure == 0, ErrorCodes.PrincipalExposureRemaining)
+        assert!(pendingWithdrawRequestCount == 0, ErrorCodes.PendingWithdrawalsRemaining)
+        assert!(totalShares == 0, ErrorCodes.SharesRemaining)
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+
+        let sweptAssets = liquidAssets + navCureReserve
+        if (sweptAssets > 0) {
+            liquidAssets = 0
+            navCureReserve = 0
+            transferTokenFromSelf!(originator, stablecoinTokenId, sweptAssets)
+        }
+
+        getStakingVault().unlock(poolId)
+        lifecycleState = LifecycleState.Closed
+
+        emit CloseoutFinalized(poolId, caller, sweptAssets)
+        exitCriticalSection()
+    }
+
+    fn getEpochEndTimestamp(epochIndex: U256) -> U256 {
+        return epochStartTimestamp + (epochIndex + 1) * epochLengthSeconds * V2_MILLIS_PER_SECOND
+    }
+
+    fn computeEpochWithdrawalPayout(request: WithdrawRequestV2) -> (U256, U256, U256) {
+        let elapsedSeconds = getEpochEndTimestamp(request.epochIndex) - request.requestTimestamp
+        let interestAmount = request.principalAtRequest * fixedAPYBps * elapsedSeconds /
+            (V2_BPS_DENOMINATOR * V2_SECONDS_PER_YEAR * V2_MILLIS_PER_SECOND)
+        let payout = request.principalAtRequest + interestAmount
+
+        let feeAmount = if (
+            interestAmount > 0 &&
+            yieldFeeBps > 0 &&
+            treasury != nullContractAddress!()
+        ) {
+            interestAmount * yieldFeeBps / V2_BPS_DENOMINATOR
+        } else {
+            0
+        }
+
+        return payout, feeAmount, payout - feeAmount
+    }
+
+    fn getMaxDeposit() -> U256 {
+        if (lifecycleState != LifecycleState.Active || liquidAssets >= totalCapacity) {
+            return 0
+        }
+
+        return totalCapacity - liquidAssets
+    }
+
+    @using(updateFields = true)
+    fn finalizeReceivableAddition(totalFundingValue: U256, addedReceivableCount: U256) -> () {
+        totalCapacity = totalCapacity + totalFundingValue
+        totalPrincipalExposure = totalPrincipalExposure + totalFundingValue
+        receivableCount = receivableCount + addedReceivableCount
+    }
+
+    fn computeRequiredStakeForExposure(exposure: U256) -> U256 {
+        let adjustedDefaultRateBps = getAdjustedDefaultRateBps()
+        if (exposure == 0 || adjustedDefaultRateBps == 0) {
+            return 0
+        }
+
+        return exposure * adjustedDefaultRateBps / V2_BPS_DENOMINATOR
+    }
+
+    fn minValue(x: U256, y: U256) -> U256 {
+        return if (x <= y) x else y
+    }
+
+    fn normalizeExpectedDefaultRateBps(rawExpectedDefaultRateBps: U256) -> U256 {
+        let adjustedDefaultRateBps = rawExpectedDefaultRateBps * 2
+        if (adjustedDefaultRateBps < V2_MIN_EXPECTED_DEFAULT_RATE_BPS) {
+            return V2_MIN_EXPECTED_DEFAULT_RATE_BPS
+        }
+
+        return adjustedDefaultRateBps
+    }
+
+    fn loadWithdrawRequest(requestId: U256) -> WithdrawRequestV2 {
+        assert!(withdrawRequests.contains!(requestId), ErrorCodes.WithdrawRequestNotFound)
+        return withdrawRequests[requestId]
+    }
+
+    fn encodeUserRequestIndexKey(user: Address, index: U256) -> ByteVec {
+        return toByteVec!(user) ++ u256To32Byte!(index)
+    }
+
+    fn encodeEpochRequestIndexKey(epochIndex: U256, index: U256) -> ByteVec {
+        return u256To32Byte!(epochIndex) ++ u256To32Byte!(index)
+    }
+
+    fn decodeReceivableId(encodedReceivableIds: ByteVec, index: U256) -> U256 {
+        let offset = index * V2_POOL_RECEIVABLE_ID_ENCODED_SIZE
+        return u256From32Byte!(
+            byteVecSlice!(encodedReceivableIds, offset, offset + V2_POOL_RECEIVABLE_ID_ENCODED_SIZE)
+        )
+    }
+
+    fn getReceivableRegistry() -> IReceivableRegistryV2Like {
+        return IReceivableRegistryV2Like(receivableRegistryId)
+    }
+
+    fn getStakingVault() -> IStakingVaultV2Like {
+        return IStakingVaultV2Like(stakingVaultId)
+    }
+
+    fn assertNotPaused() -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+    }
+
+    fn assertCanAddReceivables() -> () {
+        assertNotPaused()
+        assertActive()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+        assertRiskOperational()
+        assert!(externalCallerAddress!() == originator, ErrorCodes.NotOriginator)
+    }
+
+    fn assertActive() -> () {
+        assert!(lifecycleState == LifecycleState.Active, ErrorCodes.InvalidLifecycleState)
+    }
+
+    fn assertNotClosed() -> () {
+        assert!(lifecycleState != LifecycleState.Closed, ErrorCodes.InvalidLifecycleState)
+    }
+
+    fn assertRiskOperational() -> () {
+        let (ignoredShortfall, coverageGap, ignoredDeadline, navFresh, frozen) = syncNavComplianceInternal()
+        touchU256(ignoredShortfall)
+        touchU256(ignoredDeadline)
+        assert!(navFresh, ErrorCodes.StaleNav)
+        assert!(!frozen, ErrorCodes.NavComplianceFrozen)
+        assert!(coverageGap == 0, ErrorCodes.NavCoverageShortfall)
+    }
+
+    fn assertRiskOperationalAfterMutation() -> () {
+        let (ignoredShortfall, coverageGap, ignoredDeadline, navFresh, frozen) = syncNavComplianceInternal()
+        touchU256(ignoredShortfall)
+        touchU256(ignoredDeadline)
+        assert!(navFresh, ErrorCodes.StaleNav)
+        assert!(!frozen, ErrorCodes.NavComplianceFrozen)
+        assert!(coverageGap == 0, ErrorCodes.NavCoverageShortfall)
+    }
+
+    @using(updateFields = true)
+    fn syncNavComplianceInternal() -> (U256, U256, U256, Bool, Bool) {
+        let (shortfall, snapshotTimestamp, navFresh) = getCurrentPoolShortfall()
+        let baseRequiredStake = getRequiredStake()
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        let coverageGap = computeCoverageGap(shortfall, stakeBuffer)
+
+        if (navFresh && coverageGap == 0) {
+            navCureDeadlineTimestamp = 0
+            navComplianceFrozen = false
+        } else if (coverageGap > 0) {
+            if (navFresh && !navComplianceFrozen && navCureDeadlineTimestamp == 0) {
+                navCureDeadlineTimestamp = snapshotTimestamp + V2_NAV_CURE_WINDOW
+            }
+
+            if (navCureDeadlineTimestamp > 0 && blockTimeStamp!() > navCureDeadlineTimestamp) {
+                navComplianceFrozen = true
+            }
+        } else {
+            touchBool(navFresh)
+        }
+
+        if (snapshotTimestamp > 0) {
+            lastProcessedNavSnapshotTimestamp = snapshotTimestamp
+        }
+
+        return shortfall, coverageGap, navCureDeadlineTimestamp, navFresh, navComplianceFrozen
+    }
+
+    fn getCurrentPoolShortfall() -> (U256, U256, Bool) {
+        let (ignoredAggregateFundingValue, ignoredAggregateNav, shortfall, snapshotTimestamp, navFresh, ignoredExists) =
+            getReceivableRegistry().getPoolNavState(poolId)
+        touchU256(ignoredAggregateFundingValue)
+        touchU256(ignoredAggregateNav)
+        touchBool(ignoredExists)
+        return shortfall, snapshotTimestamp, navFresh
+    }
+
+    fn getStakeBuffer(currentStake: U256, baseRequiredStake: U256) -> U256 {
+        if (currentStake <= baseRequiredStake) {
+            return 0
+        }
+
+        return currentStake - baseRequiredStake
+    }
+
+    fn computeCoverageGap(shortfall: U256, stakeBuffer: U256) -> U256 {
+        let coveredByStakeAndReserve = stakeBuffer + navCureReserve
+        if (shortfall <= coveredByStakeAndReserve) {
+            return 0
+        }
+
+        return shortfall - coveredByStakeAndReserve
+    }
+
+    fn computeTotalRequiredStake(baseRequiredStake: U256, shortfall: U256) -> U256 {
+        let additionalStakeRequired = if (shortfall > navCureReserve) {
+            shortfall - navCureReserve
+        } else {
+            0
+        }
+
+        return baseRequiredStake + additionalStakeRequired
+    }
+
+    fn getTotalRequiredStake() -> U256 {
+        let shortfall = getNavShortfall()
+        return computeTotalRequiredStake(getRequiredStake(), shortfall)
+    }
+
+    fn computeWithdrawableNavReserve(shortfall: U256, stakeBuffer: U256) -> U256 {
+        let reserveNeeded = if (shortfall > stakeBuffer) shortfall - stakeBuffer else 0
+        if (navCureReserve <= reserveNeeded) {
+            return 0
+        }
+
+        return navCureReserve - reserveNeeded
+    }
+
+    fn touchU256(value: U256) -> () {
+        assert!(value >= 0, ErrorCodes.Unauthorized)
+    }
+
+    fn touchBool(value: Bool) -> () {
+        assert!(value || !value, ErrorCodes.Unauthorized)
+    }
+
+}

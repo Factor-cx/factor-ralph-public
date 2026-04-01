@@ -1,0 +1,193 @@
+Contract AccessController(
+    admin: Address,
+    mut paused: Bool
+) {
+    mapping[Address, Bool] admins
+    mapping[Address, Bool] operators
+    mapping[Address, Bool] originators
+    mapping[Address, Bool] pausers
+
+    event RoleGranted(role: ByteVec, account: Address, actor: Address)
+    event RoleRevoked(role: ByteVec, account: Address, actor: Address)
+    event Paused(actor: Address)
+    event Unpaused(actor: Address)
+    event Upgraded(actor: Address)
+    event UpgradedWithFields(actor: Address)
+
+    enum ErrorCodes {
+        NotAdmin = 0
+        NotOperator = 1
+        NotOriginator = 2
+        NotPauser = 3
+        ContractPaused = 4
+        RootAdminCannotBeRevoked = 5
+        InvalidAddress = 6
+    }
+
+    pub fn hasAdmin(account: Address) -> Bool {
+        return account == admin || admins.contains!(account)
+    }
+
+    pub fn hasOperator(account: Address) -> Bool {
+        return operators.contains!(account)
+    }
+
+    pub fn hasOriginator(account: Address) -> Bool {
+        return originators.contains!(account)
+    }
+
+    pub fn hasPauser(account: Address) -> Bool {
+        return pausers.contains!(account)
+    }
+
+    pub fn isPaused() -> Bool {
+        return paused
+    }
+
+    pub fn assertAdmin(account: Address) -> () {
+        assert!(hasAdmin(account), ErrorCodes.NotAdmin)
+    }
+
+    pub fn assertNotPaused() -> () {
+        assert!(!paused, ErrorCodes.ContractPaused)
+    }
+
+    pub fn assertOperator(account: Address) -> () {
+        assert!(hasOperator(account), ErrorCodes.NotOperator)
+    }
+
+    pub fn assertOriginator(account: Address) -> () {
+        assert!(hasOriginator(account), ErrorCodes.NotOriginator)
+    }
+
+    pub fn assertPauser(account: Address) -> () {
+        assert!(hasPauser(account), ErrorCodes.NotPauser)
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn grantAdmin(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(account != nullContractAddress!(), ErrorCodes.InvalidAddress)
+
+        if (account != admin && !admins.contains!(account)) {
+            admins.insert!(account, true)
+            emit RoleGranted(b`ADMIN`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn revokeAdmin(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(account != admin, ErrorCodes.RootAdminCannotBeRevoked)
+
+        if (admins.contains!(account)) {
+            admins.remove!(account)
+            emit RoleRevoked(b`ADMIN`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn grantOperator(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(account != nullContractAddress!(), ErrorCodes.InvalidAddress)
+
+        if (!operators.contains!(account)) {
+            operators.insert!(account, true)
+            emit RoleGranted(b`OPERATOR`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn revokeOperator(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+
+        if (operators.contains!(account)) {
+            operators.remove!(account)
+            emit RoleRevoked(b`OPERATOR`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn grantOriginator(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(account != nullContractAddress!(), ErrorCodes.InvalidAddress)
+
+        if (!originators.contains!(account)) {
+            originators.insert!(account, true)
+            emit RoleGranted(b`ORIGINATOR`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn revokeOriginator(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+
+        if (originators.contains!(account)) {
+            originators.remove!(account)
+            emit RoleRevoked(b`ORIGINATOR`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn grantPauser(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(account != nullContractAddress!(), ErrorCodes.InvalidAddress)
+
+        if (!pausers.contains!(account)) {
+            pausers.insert!(account, true)
+            emit RoleGranted(b`PAUSER`, account, caller)
+        }
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn revokePauser(account: Address) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+
+        if (pausers.contains!(account)) {
+            pausers.remove!(account)
+            emit RoleRevoked(b`PAUSER`, account, caller)
+        }
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn pause() -> () {
+        let caller = callerAddress!()
+        assert!(hasPauser(caller), ErrorCodes.NotPauser)
+        paused = true
+        emit Paused(caller)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn unpause() -> () {
+        let caller = callerAddress!()
+        assert!(hasPauser(caller), ErrorCodes.NotPauser)
+        paused = false
+        emit Unpaused(caller)
+    }
+
+    @using(checkExternalCaller = false)
+    pub fn upgrade(newCode: ByteVec) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        emit Upgraded(caller)
+        migrate!(newCode)
+    }
+
+    @using(updateFields = true, checkExternalCaller = false)
+    pub fn upgradeWithFields(newCode: ByteVec, newAdmin: Address, newPaused: Bool) -> () {
+        let caller = callerAddress!()
+        assert!(hasAdmin(caller), ErrorCodes.NotAdmin)
+        assert!(newAdmin != nullContractAddress!(), ErrorCodes.InvalidAddress)
+        let (encodedImmFields, encodedMutFields) = AccessController.encodeFields!(newAdmin, newPaused)
+        emit UpgradedWithFields(caller)
+        migrateWithFields!(newCode, encodedImmFields, encodedMutFields)
+    }
+}

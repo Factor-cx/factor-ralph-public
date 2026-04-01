@@ -1,0 +1,48 @@
+Contract StablecoinRegistry(accessController: AccessController) {
+    mapping[ByteVec, Bool] stablecoins
+
+    event StablecoinAdded(tokenId: ByteVec)
+    event StablecoinRemoved(tokenId: ByteVec)
+
+    enum ErrorCodes {
+        ContractPaused = 0
+        NotOperator = 1
+        DuplicateStablecoin = 2
+        StablecoinNotApproved = 3
+        InvalidTokenId = 4
+    }
+
+    pub fn isStablecoin(tokenId: ByteVec) -> Bool {
+        return stablecoins.contains!(tokenId)
+    }
+
+    @using(updateFields = true)
+    pub fn addStablecoin(tokenId: ByteVec) -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+        checkCaller!(
+            accessController.hasOperator(externalCallerAddress!()),
+            ErrorCodes.NotOperator
+        )
+        assert!(tokenId != b``, ErrorCodes.InvalidTokenId)
+        assert!(!stablecoins.contains!(tokenId), ErrorCodes.DuplicateStablecoin)
+
+        stablecoins.insert!(tokenId, true)
+
+        emit StablecoinAdded(tokenId)
+    }
+
+    @using(updateFields = true)
+    pub fn removeStablecoin(tokenId: ByteVec) -> () {
+        assert!(!accessController.isPaused(), ErrorCodes.ContractPaused)
+        checkCaller!(
+            accessController.hasOperator(externalCallerAddress!()),
+            ErrorCodes.NotOperator
+        )
+        assert!(tokenId != b``, ErrorCodes.InvalidTokenId)
+        assert!(stablecoins.contains!(tokenId), ErrorCodes.StablecoinNotApproved)
+
+        stablecoins.remove!(tokenId)
+
+        emit StablecoinRemoved(tokenId)
+    }
+}

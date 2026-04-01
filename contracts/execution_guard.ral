@@ -1,0 +1,16 @@
+Abstract Contract ExecutionGuard(mut executionLocked: Bool) {
+    fn assertNotLocked(errorCode: U256) -> () {
+        assert!(!executionLocked, errorCode)
+    }
+
+    @using(updateFields = true)
+    fn enterCriticalSection(errorCode: U256) -> () {
+        assert!(!executionLocked, errorCode)
+        executionLocked = true
+    }
+
+    @using(updateFields = true)
+    fn exitCriticalSection() -> () {
+        executionLocked = false
+    }
+}
