@@ -72,6 +72,5 @@ Interface IPoolTemplateV2Like {
     @using(preapprovedAssets = true)
     pub fn postNavCureReserve(amount: U256) -> ()
 
-    @using(updateFields = true)
-    pub fn syncNavCompliance(refresh: Bool) -> U256
+    pub fn syncNavCompliance() -> U256
 }

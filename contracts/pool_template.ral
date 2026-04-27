@@ -1,9 +1,5 @@
-const V2_BPS_DENOMINATOR = 10000
 const V2_SECONDS_PER_YEAR = 31536000
 const V2_MILLIS_PER_SECOND = 1000
-const V2_MIN_EXPECTED_DEFAULT_RATE_BPS = 500
-const V2_POOL_RECEIVABLE_ID_ENCODED_SIZE = 32
-const V2_NAV_CURE_WINDOW = 172800000
 
 struct WithdrawRequestV2 {
     mut user: Address,
@@ -107,6 +103,8 @@ Contract PoolTemplateV2(
         NavComplianceFrozen = 23
         InvalidNavReserveAmount = 24
         NavReserveReleaseUnavailable = 25
+        InvalidCollateralTokenModel = 26
+        DuplicateReceivable = 27
     }
 
     pub fn totalAssets() -> U256 {
@@ -245,9 +243,8 @@ Contract PoolTemplateV2(
         let (shortfall, ignoredSnapshotTimestamp, ignoredNavFresh) = getCurrentPoolShortfall()
         touchU256(ignoredSnapshotTimestamp)
         touchBool(ignoredNavFresh)
-        let currentStake = getStakingVault().getRemainingStake(poolId)
         let baseRequiredStake = getRequiredStake()
-        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        let stakeBuffer = getCoverageStakeBuffer(baseRequiredStake)
         return computeCoverageGap(shortfall, stakeBuffer)
     }
 
@@ -441,7 +438,7 @@ Contract PoolTemplateV2(
         let (payout, feeAmount, toUser) = computeEpochWithdrawalPayout(request)
         let userLiquidityFromPool = minValue(liquidAssets, toUser)
         let userShortfall = toUser - userLiquidityFromPool
-        let stakeCanCoverStablecoin = stakeTokenId == stablecoinTokenId
+        let stakeCanCoverStablecoin = canStakeCoverPoolAssets()
 
         let availableStakeForUser = if (stakeCanCoverStablecoin) {
             getStakingVault().getRemainingStake(poolId)
@@ -545,7 +542,7 @@ Contract PoolTemplateV2(
         emit NavCureReservePosted(poolId, caller, amount, navCureReserve)
     }
 
-    @using(preapprovedAssets = true, payToContractOnly = false, checkExternalCaller = false)
+    @using(preapprovedAssets = true, checkExternalCaller = false)
     pub fn topUpNavCoverageStake(amount: U256) -> () {
         assertNotPaused()
         assertNotClosed()
@@ -554,6 +551,7 @@ Contract PoolTemplateV2(
         let caller = externalCallerAddress!()
         assert!(caller == originator, ErrorCodes.NotOriginator)
         assert!(amount > 0, ErrorCodes.InvalidAssets)
+        assert!(canStakeCoverPoolAssets(), ErrorCodes.InvalidCollateralTokenModel)
 
         enterCriticalSection(ErrorCodes.ExecutionLocked)
         getStakingVault().topUpStake{caller -> stakeTokenId: amount}(poolId, originator, amount)
@@ -581,9 +579,8 @@ Contract PoolTemplateV2(
         let currentEpochIndex = getCurrentEpochIndex()
         assert!(currentEpochIndex > lastNavReserveReleaseEpoch, ErrorCodes.NavReserveReleaseUnavailable)
 
-        let currentStake = getStakingVault().getRemainingStake(poolId)
         let baseRequiredStake = getRequiredStake()
-        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        let stakeBuffer = getCoverageStakeBuffer(baseRequiredStake)
         let maxWithdrawable = computeWithdrawableNavReserve(shortfall, stakeBuffer)
         assert!(amount <= maxWithdrawable, ErrorCodes.NavCoverageShortfall)
 
@@ -633,9 +630,10 @@ Contract PoolTemplateV2(
         assertCanAddReceivables()
         assert!(receivableIdsCount > 0, ErrorCodes.InvalidReceivableCount)
         assert!(
-            size!(receivableIdsData) == receivableIdsCount * V2_POOL_RECEIVABLE_ID_ENCODED_SIZE,
+            size!(receivableIdsData) == receivableIdsCount * PROTOCOL_U256_SLOT_SIZE,
             ErrorCodes.InvalidReceivableEncoding
         )
+        assertNoDuplicateReceivableIds(receivableIdsData, receivableIdsCount)
 
         enterCriticalSection(ErrorCodes.ExecutionLocked)
 
@@ -670,8 +668,7 @@ Contract PoolTemplateV2(
     }
 
     @using(checkExternalCaller = false)
-    pub fn syncNavCompliance(refresh: Bool) -> U256 {
-        assert!(refresh || !refresh, ErrorCodes.Unauthorized)
+    pub fn syncNavCompliance() -> U256 {
         assertNotPaused()
         let (ignoredShortfall, coverageGap, ignoredDeadline, ignoredNavFresh, ignoredFrozen) = syncNavComplianceInternal()
         touchU256(ignoredShortfall)
@@ -767,7 +764,7 @@ Contract PoolTemplateV2(
     fn computeEpochWithdrawalPayout(request: WithdrawRequestV2) -> (U256, U256, U256) {
         let elapsedSeconds = getEpochEndTimestamp(request.epochIndex) - request.requestTimestamp
         let interestAmount = request.principalAtRequest * fixedAPYBps * elapsedSeconds /
-            (V2_BPS_DENOMINATOR * V2_SECONDS_PER_YEAR * V2_MILLIS_PER_SECOND)
+            (PROTOCOL_BPS_DENOMINATOR * V2_SECONDS_PER_YEAR * V2_MILLIS_PER_SECOND)
         let payout = request.principalAtRequest + interestAmount
 
         let feeAmount = if (
@@ -775,7 +772,7 @@ Contract PoolTemplateV2(
             yieldFeeBps > 0 &&
             treasury != nullContractAddress!()
         ) {
-            interestAmount * yieldFeeBps / V2_BPS_DENOMINATOR
+            interestAmount * yieldFeeBps / PROTOCOL_BPS_DENOMINATOR
         } else {
             0
         }
@@ -804,7 +801,7 @@ Contract PoolTemplateV2(
             return 0
         }
 
-        return exposure * adjustedDefaultRateBps / V2_BPS_DENOMINATOR
+        return exposure * adjustedDefaultRateBps / PROTOCOL_BPS_DENOMINATOR
     }
 
     fn minValue(x: U256, y: U256) -> U256 {
@@ -813,8 +810,8 @@ Contract PoolTemplateV2(
 
     fn normalizeExpectedDefaultRateBps(rawExpectedDefaultRateBps: U256) -> U256 {
         let adjustedDefaultRateBps = rawExpectedDefaultRateBps * 2
-        if (adjustedDefaultRateBps < V2_MIN_EXPECTED_DEFAULT_RATE_BPS) {
-            return V2_MIN_EXPECTED_DEFAULT_RATE_BPS
+        if (adjustedDefaultRateBps < PROTOCOL_MIN_EXPECTED_DEFAULT_RATE_BPS) {
+            return PROTOCOL_MIN_EXPECTED_DEFAULT_RATE_BPS
         }
 
         return adjustedDefaultRateBps
@@ -834,10 +831,26 @@ Contract PoolTemplateV2(
     }
 
     fn decodeReceivableId(encodedReceivableIds: ByteVec, index: U256) -> U256 {
-        let offset = index * V2_POOL_RECEIVABLE_ID_ENCODED_SIZE
+        let offset = index * PROTOCOL_U256_SLOT_SIZE
         return u256From32Byte!(
-            byteVecSlice!(encodedReceivableIds, offset, offset + V2_POOL_RECEIVABLE_ID_ENCODED_SIZE)
+            byteVecSlice!(encodedReceivableIds, offset, offset + PROTOCOL_U256_SLOT_SIZE)
         )
+    }
+
+    fn assertNoDuplicateReceivableIds(encodedReceivableIds: ByteVec, receivableIdsCount: U256) -> () {
+        for (let mut index = 0; index < receivableIdsCount; index = index + 1) {
+            let receivableId = decodeReceivableId(encodedReceivableIds, index)
+            for (
+                let mut comparisonIndex = index + 1;
+                comparisonIndex < receivableIdsCount;
+                comparisonIndex = comparisonIndex + 1
+            ) {
+                assert!(
+                    receivableId != decodeReceivableId(encodedReceivableIds, comparisonIndex),
+                    ErrorCodes.DuplicateReceivable
+                )
+            }
+        }
     }
 
     fn getReceivableRegistry() -> IReceivableRegistryV2Like {
@@ -890,8 +903,7 @@ Contract PoolTemplateV2(
     fn syncNavComplianceInternal() -> (U256, U256, U256, Bool, Bool) {
         let (shortfall, snapshotTimestamp, navFresh) = getCurrentPoolShortfall()
         let baseRequiredStake = getRequiredStake()
-        let currentStake = getStakingVault().getRemainingStake(poolId)
-        let stakeBuffer = getStakeBuffer(currentStake, baseRequiredStake)
+        let stakeBuffer = getCoverageStakeBuffer(baseRequiredStake)
         let coverageGap = computeCoverageGap(shortfall, stakeBuffer)
 
         if (navFresh && coverageGap == 0) {
@@ -899,7 +911,7 @@ Contract PoolTemplateV2(
             navComplianceFrozen = false
         } else if (coverageGap > 0) {
             if (navFresh && !navComplianceFrozen && navCureDeadlineTimestamp == 0) {
-                navCureDeadlineTimestamp = snapshotTimestamp + V2_NAV_CURE_WINDOW
+                navCureDeadlineTimestamp = snapshotTimestamp + PROTOCOL_NAV_CURE_WINDOW
             }
 
             if (navCureDeadlineTimestamp > 0 && blockTimeStamp!() > navCureDeadlineTimestamp) {
@@ -931,6 +943,19 @@ Contract PoolTemplateV2(
         }
 
         return currentStake - baseRequiredStake
+    }
+
+    fn canStakeCoverPoolAssets() -> Bool {
+        return stakeTokenId == stablecoinTokenId
+    }
+
+    fn getCoverageStakeBuffer(baseRequiredStake: U256) -> U256 {
+        if (!canStakeCoverPoolAssets()) {
+            return 0
+        }
+
+        let currentStake = getStakingVault().getRemainingStake(poolId)
+        return getStakeBuffer(currentStake, baseRequiredStake)
     }
 
     fn computeCoverageGap(shortfall: U256, stakeBuffer: U256) -> U256 {
@@ -966,6 +991,7 @@ Contract PoolTemplateV2(
         return navCureReserve - reserveNeeded
     }
 
+    // Consume otherwise-unused values returned from multi-value calls.
     fn touchU256(value: U256) -> () {
         assert!(value >= 0, ErrorCodes.Unauthorized)
     }

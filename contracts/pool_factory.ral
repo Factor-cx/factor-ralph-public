@@ -1,6 +1,3 @@
-const V2_FACTORY_BPS_DENOMINATOR = 10000
-const V2_FACTORY_LIFECYCLE_ACTIVE = 0
-
 Contract PoolFactoryV2(
     accessController: AccessController,
     stablecoinRegistry: StablecoinRegistry,
@@ -36,6 +33,7 @@ Contract PoolFactoryV2(
         InvalidCapacity = 7
         InvalidReceivableCount = 8
         InvalidTemplate = 9
+        InvalidCollateralTokenModel = 10
     }
 
     pub fn getPool(poolId: U256) -> Address {
@@ -75,7 +73,8 @@ Contract PoolFactoryV2(
         assert!(accessController.hasOriginator(caller), ErrorCodes.Unauthorized)
         assert!(originatorRegistry.isOriginator(originator), ErrorCodes.OriginatorNotApproved)
         assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), ErrorCodes.StablecoinNotApproved)
-        assert!(fixedAPYBps <= V2_FACTORY_BPS_DENOMINATOR, ErrorCodes.InvalidFixedAPY)
+        assert!(stablecoinTokenId == stakeTokenId, ErrorCodes.InvalidCollateralTokenModel)
+        assert!(fixedAPYBps <= PROTOCOL_BPS_DENOMINATOR, ErrorCodes.InvalidFixedAPY)
         assert!(epochLengthSeconds > 0, ErrorCodes.InvalidEpochLength)
         assert!(initialCapacity > 0, ErrorCodes.InvalidCapacity)
         assert!(initialReceivableCount > 0, ErrorCodes.InvalidReceivableCount)
@@ -108,7 +107,7 @@ Contract PoolFactoryV2(
             initialReceivableCount,
             0,
             false,
-            V2_FACTORY_LIFECYCLE_ACTIVE,
+            PROTOCOL_LIFECYCLE_ACTIVE,
             0,
             0,
             0,

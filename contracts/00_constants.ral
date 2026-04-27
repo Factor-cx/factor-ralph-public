@@ -1,0 +1,22 @@
+// Shared protocol constants resolved globally at Ralph compile time.
+
+// BPS
+const PROTOCOL_BPS_DENOMINATOR = 10000
+const PROTOCOL_MIN_EXPECTED_DEFAULT_RATE_BPS = 500
+
+// Time windows (milliseconds)
+const PROTOCOL_NAV_FRESHNESS_WINDOW = 86400000
+const PROTOCOL_NAV_CURE_WINDOW = 172800000
+
+// Packed U256 encoding
+const PROTOCOL_U256_SLOT_SIZE = 32
+
+// Lifecycle states
+const PROTOCOL_LIFECYCLE_ACTIVE = 0
+
+// This no-op contract keeps the shared constants in the contract compilation pass.
+Contract ProtocolConstantsAnchor() {
+    pub fn isReady() -> Bool {
+        return true
+    }
+}

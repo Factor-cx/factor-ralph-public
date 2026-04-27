@@ -1,7 +1,5 @@
 const RECEIVABLE_V2_BYTES32_SIZE = 32
 const RECEIVABLE_V2_MAX_DEFAULT_PROPENSITY = 100
-const RECEIVABLE_V2_ID_ENCODED_SIZE = 32
-const RECEIVABLE_V2_NAV_FRESHNESS_WINDOW = 86400000
 
 struct ReceivableV2 {
     mut owner: Address,
@@ -24,7 +22,7 @@ struct PoolNavStateV2 {
     mut lastNavSnapshotTimestamp: U256
 }
 
-Contract ReceivableRegistry(
+Contract ReceivableRegistryV2(
     accessController: AccessController,
     mut poolFactoryId: ByteVec,
     mut navUpdater: Address,
@@ -305,11 +303,11 @@ Contract ReceivableRegistry(
         assert!(poolBoundReceivableCounts.contains!(poolId), ErrorCodes.SnapshotCountMismatch)
         assert!(count == poolBoundReceivableCounts[poolId], ErrorCodes.SnapshotCountMismatch)
         assert!(
-            size!(receivableIdsData) == count * RECEIVABLE_V2_ID_ENCODED_SIZE,
+            size!(receivableIdsData) == count * PROTOCOL_U256_SLOT_SIZE,
             ErrorCodes.InvalidSnapshotEncoding
         )
         assert!(
-            size!(navsData) == count * RECEIVABLE_V2_ID_ENCODED_SIZE,
+            size!(navsData) == count * PROTOCOL_U256_SLOT_SIZE,
             ErrorCodes.InvalidSnapshotEncoding
         )
         assert!(
@@ -419,7 +417,7 @@ Contract ReceivableRegistry(
         emit ReceivableBurned(receivableId, immediateCaller)
     }
 
-    @using(preapprovedAssets = true, checkExternalCaller = false)
+    @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
     pub fn bindReceivableToPoolWithHash(
         receivableId: U256,
         poolId: U256,
@@ -441,9 +439,7 @@ Contract ReceivableRegistry(
         if (isCalledFromTxScript!()) {
             assert!(externalCaller == originator, ErrorCodes.NotOriginator)
         } else {
-            let calledByPool = immediateCaller == poolAddress || externalCaller == poolAddress
-            let calledByOriginator = immediateCaller == originator || externalCaller == originator
-            assert!(calledByPool || calledByOriginator, ErrorCodes.InvalidCaller)
+            assert!(immediateCaller == poolAddress, ErrorCodes.InvalidCaller)
         }
 
         let poolOriginator = getPoolLifecycle(poolAddress).getOriginator()
@@ -454,53 +450,44 @@ Contract ReceivableRegistry(
         assert!(receivable.status == ReceivableStatus.Active, ErrorCodes.InactiveReceivable)
         assert!(receivable.navInitialized, ErrorCodes.NavNotInitialized)
         assert!(isNavFresh(receivable.lastNavUpdateTimestamp), ErrorCodes.StaleNav)
+        assert!(receivable.boundPoolId == 0, ErrorCodes.AlreadyBound)
 
         let hasCommitment = isNonZeroBytes32(receivable.bindingCommitment)
-        if (receivable.boundPoolId == 0) {
-            if (hasCommitment) {
-                assert!(bindingHash == receivable.bindingCommitment, ErrorCodes.InvalidBindingCommitment)
-            }
+        if (hasCommitment) {
+            assert!(bindingHash == receivable.bindingCommitment, ErrorCodes.InvalidBindingCommitment)
+        }
 
-            receivable.boundPoolId = poolId
-            receivable.bindingHash = bindingHash
-            receivables[receivableId] = receivable
+        receivable.boundPoolId = poolId
+        receivable.bindingHash = bindingHash
+        receivables[receivableId] = receivable
 
-            let count = if (poolBoundReceivableCounts.contains!(poolId)) poolBoundReceivableCounts[poolId] else 0
-            let indexKey = encodePoolReceivableIndexKey(poolId, count)
-            poolReceivableIds.insert!(callerAddress!(), indexKey, receivableId)
-            if (poolBoundReceivableCounts.contains!(poolId)) {
-                poolBoundReceivableCounts[poolId] = count + 1
-            } else {
-                poolBoundReceivableCounts.insert!(callerAddress!(), poolId, 1)
-            }
-
-            if (!poolNavStates.contains!(poolId)) {
-                let poolNavState = PoolNavStateV2 {
-                    aggregateFundingValue: receivable.fundingValue,
-                    aggregateNav: receivable.currentNav,
-                    lastNavSnapshotTimestamp: receivable.lastNavUpdateTimestamp
-                }
-                poolNavStates.insert!(callerAddress!(), poolId, poolNavState)
-            } else {
-                let mut poolNavState = poolNavStates[poolId]
-                poolNavState.aggregateFundingValue = poolNavState.aggregateFundingValue + receivable.fundingValue
-                poolNavState.aggregateNav = poolNavState.aggregateNav + receivable.currentNav
-                if (
-                    poolNavState.lastNavSnapshotTimestamp == 0 ||
-                    receivable.lastNavUpdateTimestamp < poolNavState.lastNavSnapshotTimestamp
-                ) {
-                    poolNavState.lastNavSnapshotTimestamp = receivable.lastNavUpdateTimestamp
-                }
-                poolNavStates[poolId] = poolNavState
-            }
+        let count = if (poolBoundReceivableCounts.contains!(poolId)) poolBoundReceivableCounts[poolId] else 0
+        let indexKey = encodePoolReceivableIndexKey(poolId, count)
+        poolReceivableIds.insert!(callerAddress!(), indexKey, receivableId)
+        if (poolBoundReceivableCounts.contains!(poolId)) {
+            poolBoundReceivableCounts[poolId] = count + 1
         } else {
-            assert!(receivable.boundPoolId == poolId, ErrorCodes.AlreadyBound)
-            let matchesExistingHash = bindingHash == receivable.bindingHash
-            let matchesCommitment = hasCommitment && bindingHash == receivable.bindingCommitment
-            assert!(matchesExistingHash || matchesCommitment, ErrorCodes.AlreadyBound)
+            poolBoundReceivableCounts.insert!(callerAddress!(), poolId, 1)
+        }
 
-            receivable.bindingHash = bindingHash
-            receivables[receivableId] = receivable
+        if (!poolNavStates.contains!(poolId)) {
+            let poolNavState = PoolNavStateV2 {
+                aggregateFundingValue: receivable.fundingValue,
+                aggregateNav: receivable.currentNav,
+                lastNavSnapshotTimestamp: receivable.lastNavUpdateTimestamp
+            }
+            poolNavStates.insert!(callerAddress!(), poolId, poolNavState)
+        } else {
+            let mut poolNavState = poolNavStates[poolId]
+            poolNavState.aggregateFundingValue = poolNavState.aggregateFundingValue + receivable.fundingValue
+            poolNavState.aggregateNav = poolNavState.aggregateNav + receivable.currentNav
+            if (
+                poolNavState.lastNavSnapshotTimestamp == 0 ||
+                receivable.lastNavUpdateTimestamp < poolNavState.lastNavSnapshotTimestamp
+            ) {
+                poolNavState.lastNavSnapshotTimestamp = receivable.lastNavUpdateTimestamp
+            }
+            poolNavStates[poolId] = poolNavState
         }
 
         emit ReceivableBound(receivableId, poolId, originator, bindingHash)
@@ -535,7 +522,7 @@ Contract ReceivableRegistry(
 
     fn isNavFresh(lastNavUpdateTimestamp: U256) -> Bool {
         return lastNavUpdateTimestamp > 0 &&
-            blockTimeStamp!() <= lastNavUpdateTimestamp + RECEIVABLE_V2_NAV_FRESHNESS_WINDOW
+            blockTimeStamp!() <= lastNavUpdateTimestamp + PROTOCOL_NAV_FRESHNESS_WINDOW
     }
 
     @using(updateFields = true)
@@ -550,9 +537,9 @@ Contract ReceivableRegistry(
     }
 
     fn decodeU256(encodedValues: ByteVec, index: U256) -> U256 {
-        let offset = index * RECEIVABLE_V2_ID_ENCODED_SIZE
+        let offset = index * PROTOCOL_U256_SLOT_SIZE
         return u256From32Byte!(
-            byteVecSlice!(encodedValues, offset, offset + RECEIVABLE_V2_ID_ENCODED_SIZE)
+            byteVecSlice!(encodedValues, offset, offset + PROTOCOL_U256_SLOT_SIZE)
         )
     }
 }

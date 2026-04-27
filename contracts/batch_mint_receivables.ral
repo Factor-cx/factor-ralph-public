@@ -1,31 +1,30 @@
-const BATCH_MINT_FIELD_SIZE = 32
-const BATCH_MINT_RECORD_SIZE = BATCH_MINT_FIELD_SIZE * 5
-const BATCH_MINT_ERROR_INVALID_COUNT = 0
-const BATCH_MINT_ERROR_INVALID_ENCODING = 1
+const BATCH_MINT_RECORD_SIZE = PROTOCOL_U256_SLOT_SIZE * 5
+const BATCH_MINT_ERR_INVALID_COUNT = 4100
+const BATCH_MINT_ERR_INVALID_ENCODING = 4101
 
 TxScript BatchMintReceivables(
-    receivableRegistry: ReceivableRegistry,
+    receivableRegistry: ReceivableRegistryV2,
     mintData: ByteVec,
     receivableCount: U256
 ) {
     @using(preapprovedAssets = true)
     pub fn main() -> () {
-        assert!(receivableCount > 0, BATCH_MINT_ERROR_INVALID_COUNT)
+        assert!(receivableCount > 0, BATCH_MINT_ERR_INVALID_COUNT)
         assert!(
             size!(mintData) == receivableCount * BATCH_MINT_RECORD_SIZE,
-            BATCH_MINT_ERROR_INVALID_ENCODING
+            BATCH_MINT_ERR_INVALID_ENCODING
         )
 
         for (let mut index = 0; index < receivableCount; index = index + 1) {
             let offset = index * BATCH_MINT_RECORD_SIZE
             let fundingValue = decodeU256(mintData, offset)
-            let maturityTimestamp = decodeU256(mintData, offset + BATCH_MINT_FIELD_SIZE)
-            let defaultPropensity = decodeU256(mintData, offset + BATCH_MINT_FIELD_SIZE * 2)
+            let maturityTimestamp = decodeU256(mintData, offset + PROTOCOL_U256_SLOT_SIZE)
+            let defaultPropensity = decodeU256(mintData, offset + PROTOCOL_U256_SLOT_SIZE * 2)
             let bindingCommitment = normalizeOptionalBytes32(
-                decodeBytes32(mintData, offset + BATCH_MINT_FIELD_SIZE * 3)
+                decodeBytes32(mintData, offset + PROTOCOL_U256_SLOT_SIZE * 3)
             )
             let metadataRef = normalizeOptionalBytes32(
-                decodeBytes32(mintData, offset + BATCH_MINT_FIELD_SIZE * 4)
+                decodeBytes32(mintData, offset + PROTOCOL_U256_SLOT_SIZE * 4)
             )
 
             let _ = receivableRegistry.mintReceivable{callerAddress!() -> ALPH: mapEntryDeposit!()}(
@@ -40,16 +39,16 @@ TxScript BatchMintReceivables(
 
     fn decodeU256(encodedMintData: ByteVec, offset: U256) -> U256 {
         return u256From32Byte!(
-            byteVecSlice!(encodedMintData, offset, offset + BATCH_MINT_FIELD_SIZE)
+            byteVecSlice!(encodedMintData, offset, offset + PROTOCOL_U256_SLOT_SIZE)
         )
     }
 
     fn decodeBytes32(encodedMintData: ByteVec, offset: U256) -> ByteVec {
-        return byteVecSlice!(encodedMintData, offset, offset + BATCH_MINT_FIELD_SIZE)
+        return byteVecSlice!(encodedMintData, offset, offset + PROTOCOL_U256_SLOT_SIZE)
     }
 
     fn normalizeOptionalBytes32(value: ByteVec) -> ByteVec {
-        if (value == zeros!(BATCH_MINT_FIELD_SIZE)) {
+        if (value == zeros!(PROTOCOL_U256_SLOT_SIZE)) {
             return b``
         }
 

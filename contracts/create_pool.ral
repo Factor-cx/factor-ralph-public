@@ -1,23 +1,21 @@
-const CREATE_POOL_V2_BPS_DENOMINATOR = 10000
-const CREATE_POOL_V2_MIN_EXPECTED_DEFAULT_RATE_BPS = 500
-const CREATE_POOL_V2_RECEIVABLE_ID_ENCODED_SIZE = 32
-const CREATE_POOL_V2_NAV_FRESHNESS_WINDOW = 86400000
-const CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_COUNT = 0
-const CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_ENCODING = 1
-const CREATE_POOL_V2_ERROR_ORIGINATOR_NOT_APPROVED = 2
-const CREATE_POOL_V2_ERROR_STABLECOIN_NOT_APPROVED = 3
-const CREATE_POOL_V2_ERROR_MISSING_RECEIVABLE = 4
-const CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_OWNER = 5
-const CREATE_POOL_V2_ERROR_RECEIVABLE_ALREADY_BOUND = 6
-const CREATE_POOL_V2_ERROR_INACTIVE_RECEIVABLE = 7
-const CREATE_POOL_V2_ERROR_NAV_NOT_INITIALIZED = 8
-const CREATE_POOL_V2_ERROR_STALE_NAV = 9
+const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_COUNT = 4000
+const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_ENCODING = 4001
+const CREATE_POOL_V2_ERR_ORIGINATOR_NOT_APPROVED = 4002
+const CREATE_POOL_V2_ERR_STABLECOIN_NOT_APPROVED = 4003
+const CREATE_POOL_V2_ERR_MISSING_RECEIVABLE = 4004
+const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_OWNER = 4005
+const CREATE_POOL_V2_ERR_RECEIVABLE_ALREADY_BOUND = 4006
+const CREATE_POOL_V2_ERR_INACTIVE_RECEIVABLE = 4007
+const CREATE_POOL_V2_ERR_NAV_NOT_INITIALIZED = 4008
+const CREATE_POOL_V2_ERR_STALE_NAV = 4009
+const CREATE_POOL_V2_ERR_INVALID_COLLATERAL_TOKEN_MODEL = 4010
+const CREATE_POOL_V2_ERR_DUPLICATE_RECEIVABLE = 4011
 
 TxScript CreatePoolV2(
     factory: PoolFactoryV2,
     originatorRegistry: OriginatorRegistry,
     stablecoinRegistry: StablecoinRegistry,
-    receivableRegistry: ReceivableRegistry,
+    receivableRegistry: ReceivableRegistryV2,
     stakingVault: StakingVaultV2,
     stablecoinTokenId: ByteVec,
     stakeTokenId: ByteVec,
@@ -35,13 +33,18 @@ TxScript CreatePoolV2(
     @using(preapprovedAssets = true)
     pub fn main() -> () {
         let originator = callerAddress!()
-        assert!(originatorRegistry.isOriginator(originator), CREATE_POOL_V2_ERROR_ORIGINATOR_NOT_APPROVED)
-        assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), CREATE_POOL_V2_ERROR_STABLECOIN_NOT_APPROVED)
-        assert!(receivableCount > 0, CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_COUNT)
+        assert!(originatorRegistry.isOriginator(originator), CREATE_POOL_V2_ERR_ORIGINATOR_NOT_APPROVED)
+        assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), CREATE_POOL_V2_ERR_STABLECOIN_NOT_APPROVED)
         assert!(
-            size!(receivableIdsData) == receivableCount * CREATE_POOL_V2_RECEIVABLE_ID_ENCODED_SIZE,
-            CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_ENCODING
+            stablecoinTokenId == stakeTokenId,
+            CREATE_POOL_V2_ERR_INVALID_COLLATERAL_TOKEN_MODEL
         )
+        assert!(receivableCount > 0, CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_COUNT)
+        assert!(
+            size!(receivableIdsData) == receivableCount * PROTOCOL_U256_SLOT_SIZE,
+            CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_ENCODING
+        )
+        assertNoDuplicateReceivableIds(receivableIdsData, receivableCount)
 
         let mut totalCapacity = 0
         let mut aggregateNav = 0
@@ -52,31 +55,23 @@ TxScript CreatePoolV2(
                 fundingValue,
                 boundPoolId,
                 status,
-                ignoredMaturityTimestamp,
-                ignoredDefaultPropensity,
-                ignoredBindingCommitment,
-                ignoredBindingHash,
-                ignoredMetadataRef,
+                _,
+                _,
+                _,
+                _,
+                _,
                 currentNav,
                 lastNavUpdateTimestamp,
                 navInitialized,
                 exists
             ) = receivableRegistry.getReceivableDetails(receivableId)
-            assert!(
-                ignoredMaturityTimestamp >= 0 &&
-                ignoredDefaultPropensity >= 0 &&
-                size!(ignoredBindingCommitment) >= 0 &&
-                size!(ignoredBindingHash) >= 0 &&
-                size!(ignoredMetadataRef) >= 0,
-                CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_COUNT
-            )
 
-            assert!(exists, CREATE_POOL_V2_ERROR_MISSING_RECEIVABLE)
-            assert!(owner == originator, CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_OWNER)
-            assert!(boundPoolId == 0, CREATE_POOL_V2_ERROR_RECEIVABLE_ALREADY_BOUND)
-            assert!(status == 0, CREATE_POOL_V2_ERROR_INACTIVE_RECEIVABLE)
-            assert!(navInitialized, CREATE_POOL_V2_ERROR_NAV_NOT_INITIALIZED)
-            assert!(isNavFresh(lastNavUpdateTimestamp), CREATE_POOL_V2_ERROR_STALE_NAV)
+            assert!(exists, CREATE_POOL_V2_ERR_MISSING_RECEIVABLE)
+            assert!(owner == originator, CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_OWNER)
+            assert!(boundPoolId == 0, CREATE_POOL_V2_ERR_RECEIVABLE_ALREADY_BOUND)
+            assert!(status == 0, CREATE_POOL_V2_ERR_INACTIVE_RECEIVABLE)
+            assert!(navInitialized, CREATE_POOL_V2_ERR_NAV_NOT_INITIALIZED)
+            assert!(isNavFresh(lastNavUpdateTimestamp), CREATE_POOL_V2_ERR_STALE_NAV)
 
             totalCapacity = totalCapacity + fundingValue
             aggregateNav = aggregateNav + currentNav
@@ -87,7 +82,7 @@ TxScript CreatePoolV2(
         let baseRequiredStake = if (totalCapacity == 0 || adjustedDefaultRateBps == 0) {
             0
         } else {
-            totalCapacity * adjustedDefaultRateBps / CREATE_POOL_V2_BPS_DENOMINATOR
+            totalCapacity * adjustedDefaultRateBps / PROTOCOL_BPS_DENOMINATOR
         }
         let additionalRequiredStake = if (initialShortfall > initialNavCureReserve) {
             initialShortfall - initialNavCureReserve
@@ -134,24 +129,39 @@ TxScript CreatePoolV2(
                 originator,
                 bindingHash
             )
-            assert!(ignoredFundingValue > 0, CREATE_POOL_V2_ERROR_MISSING_RECEIVABLE)
+            assert!(ignoredFundingValue > 0, CREATE_POOL_V2_ERR_MISSING_RECEIVABLE)
         }
 
-        let ignoredCoverageGap = pool.syncNavCompliance(true)
-        assert!(ignoredCoverageGap >= 0, CREATE_POOL_V2_ERROR_INVALID_RECEIVABLE_COUNT)
+        let _ = pool.syncNavCompliance()
     }
 
     fn decodeReceivableId(encodedReceivableIds: ByteVec, index: U256) -> U256 {
-        let offset = index * CREATE_POOL_V2_RECEIVABLE_ID_ENCODED_SIZE
+        let offset = index * PROTOCOL_U256_SLOT_SIZE
         return u256From32Byte!(
-            byteVecSlice!(encodedReceivableIds, offset, offset + CREATE_POOL_V2_RECEIVABLE_ID_ENCODED_SIZE)
+            byteVecSlice!(encodedReceivableIds, offset, offset + PROTOCOL_U256_SLOT_SIZE)
         )
+    }
+
+    fn assertNoDuplicateReceivableIds(encodedReceivableIds: ByteVec, receivableIdsCount: U256) -> () {
+        for (let mut index = 0; index < receivableIdsCount; index = index + 1) {
+            let receivableId = decodeReceivableId(encodedReceivableIds, index)
+            for (
+                let mut comparisonIndex = index + 1;
+                comparisonIndex < receivableIdsCount;
+                comparisonIndex = comparisonIndex + 1
+            ) {
+                assert!(
+                    receivableId != decodeReceivableId(encodedReceivableIds, comparisonIndex),
+                    CREATE_POOL_V2_ERR_DUPLICATE_RECEIVABLE
+                )
+            }
+        }
     }
 
     fn normalizeExpectedDefaultRateBps(rawExpectedDefaultRateBps: U256) -> U256 {
         let adjustedDefaultRateBps = rawExpectedDefaultRateBps * 2
-        if (adjustedDefaultRateBps < CREATE_POOL_V2_MIN_EXPECTED_DEFAULT_RATE_BPS) {
-            return CREATE_POOL_V2_MIN_EXPECTED_DEFAULT_RATE_BPS
+        if (adjustedDefaultRateBps < PROTOCOL_MIN_EXPECTED_DEFAULT_RATE_BPS) {
+            return PROTOCOL_MIN_EXPECTED_DEFAULT_RATE_BPS
         }
 
         return adjustedDefaultRateBps
@@ -159,6 +169,6 @@ TxScript CreatePoolV2(
 
     fn isNavFresh(lastNavUpdateTimestamp: U256) -> Bool {
         return lastNavUpdateTimestamp > 0 &&
-            blockTimeStamp!() <= lastNavUpdateTimestamp + CREATE_POOL_V2_NAV_FRESHNESS_WINDOW
+            blockTimeStamp!() <= lastNavUpdateTimestamp + PROTOCOL_NAV_FRESHNESS_WINDOW
     }
 }
