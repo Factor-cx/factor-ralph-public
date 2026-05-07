@@ -16,11 +16,12 @@ Contract PoolFactoryV2(
         vault: Address,
         originator: Address,
         stablecoinTokenId: ByteVec,
-        fixedAPYBps: U256,
-        epochLengthSeconds: U256,
+        seniorTargetAPYBps: U256,
+        juniorTargetAPYBps: U256,
         totalCapacity: U256,
         receivableCount: U256
     )
+    event PoolTrancheCapacitiesConfigured(poolId: U256, seniorCapacity: U256, juniorCapacity: U256)
 
     enum ErrorCodes {
         ContractPaused = 0
@@ -28,12 +29,13 @@ Contract PoolFactoryV2(
         InvalidOriginator = 2
         OriginatorNotApproved = 3
         StablecoinNotApproved = 4
-        InvalidFixedAPY = 5
+        InvalidTargetYield = 5
         InvalidEpochLength = 6
         InvalidCapacity = 7
         InvalidReceivableCount = 8
         InvalidTemplate = 9
         InvalidCollateralTokenModel = 10
+        InvalidTrancheCapacity = 11
     }
 
     pub fn getPool(poolId: U256) -> Address {
@@ -56,13 +58,16 @@ Contract PoolFactoryV2(
     pub fn createPool(
         stablecoinTokenId: ByteVec,
         originator: Address,
-        fixedAPYBps: U256,
+        seniorTargetAPYBps: U256,
+        juniorTargetAPYBps: U256,
         expectedDefaultRateBps: U256,
         epochLengthSeconds: U256,
         name: ByteVec,
         symbol: ByteVec,
         treasury: Address,
         initialCapacity: U256,
+        seniorCapacity: U256,
+        juniorCapacity: U256,
         initialReceivableCount: U256
     ) -> (U256, Address) {
         assertNotPaused()
@@ -74,9 +79,13 @@ Contract PoolFactoryV2(
         assert!(originatorRegistry.isOriginator(originator), ErrorCodes.OriginatorNotApproved)
         assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), ErrorCodes.StablecoinNotApproved)
         assert!(stablecoinTokenId == stakeTokenId, ErrorCodes.InvalidCollateralTokenModel)
-        assert!(fixedAPYBps <= PROTOCOL_BPS_DENOMINATOR, ErrorCodes.InvalidFixedAPY)
+        assert!(seniorTargetAPYBps <= PROTOCOL_BPS_DENOMINATOR, ErrorCodes.InvalidTargetYield)
+        assert!(juniorTargetAPYBps <= PROTOCOL_BPS_DENOMINATOR, ErrorCodes.InvalidTargetYield)
+        assert!(juniorTargetAPYBps >= seniorTargetAPYBps, ErrorCodes.InvalidTargetYield)
         assert!(epochLengthSeconds > 0, ErrorCodes.InvalidEpochLength)
         assert!(initialCapacity > 0, ErrorCodes.InvalidCapacity)
+        assert!(seniorCapacity > 0 && juniorCapacity > 0, ErrorCodes.InvalidTrancheCapacity)
+        assert!(seniorCapacity + juniorCapacity == initialCapacity, ErrorCodes.InvalidTrancheCapacity)
         assert!(initialReceivableCount > 0, ErrorCodes.InvalidReceivableCount)
         assert!(poolTemplateId != b``, ErrorCodes.InvalidTemplate)
 
@@ -92,14 +101,19 @@ Contract PoolFactoryV2(
             stakeTokenId,
             poolId,
             originator,
-            fixedAPYBps,
+            seniorTargetAPYBps,
+            juniorTargetAPYBps,
             expectedDefaultRateBps,
             epochLengthSeconds,
             epochStartTimestamp,
             name,
             symbol,
             initialCapacity,
+            seniorCapacity,
+            juniorCapacity,
             initialCapacity,
+            0,
+            0,
             0,
             0,
             0,
@@ -131,11 +145,12 @@ Contract PoolFactoryV2(
             poolAddress,
             originator,
             stablecoinTokenId,
-            fixedAPYBps,
-            epochLengthSeconds,
+            seniorTargetAPYBps,
+            juniorTargetAPYBps,
             initialCapacity,
             initialReceivableCount
         )
+        emit PoolTrancheCapacitiesConfigured(poolId, seniorCapacity, juniorCapacity)
 
         return poolId, poolAddress
     }

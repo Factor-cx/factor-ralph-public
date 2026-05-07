@@ -1,16 +1,3 @@
-const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_COUNT = 4000
-const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_ENCODING = 4001
-const CREATE_POOL_V2_ERR_ORIGINATOR_NOT_APPROVED = 4002
-const CREATE_POOL_V2_ERR_STABLECOIN_NOT_APPROVED = 4003
-const CREATE_POOL_V2_ERR_MISSING_RECEIVABLE = 4004
-const CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_OWNER = 4005
-const CREATE_POOL_V2_ERR_RECEIVABLE_ALREADY_BOUND = 4006
-const CREATE_POOL_V2_ERR_INACTIVE_RECEIVABLE = 4007
-const CREATE_POOL_V2_ERR_NAV_NOT_INITIALIZED = 4008
-const CREATE_POOL_V2_ERR_STALE_NAV = 4009
-const CREATE_POOL_V2_ERR_INVALID_COLLATERAL_TOKEN_MODEL = 4010
-const CREATE_POOL_V2_ERR_DUPLICATE_RECEIVABLE = 4011
-
 TxScript CreatePoolV2(
     factory: PoolFactoryV2,
     originatorRegistry: OriginatorRegistry,
@@ -19,7 +6,8 @@ TxScript CreatePoolV2(
     stakingVault: StakingVaultV2,
     stablecoinTokenId: ByteVec,
     stakeTokenId: ByteVec,
-    fixedAPYBps: U256,
+    seniorTargetAPYBps: U256,
+    juniorTargetAPYBps: U256,
     expectedDefaultRateBps: U256,
     epochLengthSeconds: U256,
     name: ByteVec,
@@ -28,21 +16,35 @@ TxScript CreatePoolV2(
     bindingHash: ByteVec,
     receivableIdsData: ByteVec,
     receivableCount: U256,
+    seniorCapacity: U256,
+    juniorCapacity: U256,
     initialNavCureReserve: U256
 ) {
     @using(preapprovedAssets = true)
     pub fn main() -> () {
         let originator = callerAddress!()
-        assert!(originatorRegistry.isOriginator(originator), CREATE_POOL_V2_ERR_ORIGINATOR_NOT_APPROVED)
-        assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), CREATE_POOL_V2_ERR_STABLECOIN_NOT_APPROVED)
+        assert!(originatorRegistry.isOriginator(originator), ERR_CREATE_POOL_ORIGINATOR_NOT_APPROVED)
+        assert!(stablecoinRegistry.isStablecoin(stablecoinTokenId), ERR_CREATE_POOL_STABLECOIN_NOT_APPROVED)
         assert!(
             stablecoinTokenId == stakeTokenId,
-            CREATE_POOL_V2_ERR_INVALID_COLLATERAL_TOKEN_MODEL
+            ERR_CREATE_POOL_INVALID_COLLATERAL_TOKEN_MODEL
         )
-        assert!(receivableCount > 0, CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_COUNT)
+        assert!(
+            seniorTargetAPYBps <= PROTOCOL_BPS_DENOMINATOR,
+            ERR_CREATE_POOL_INVALID_TARGET_YIELD
+        )
+        assert!(
+            juniorTargetAPYBps <= PROTOCOL_BPS_DENOMINATOR,
+            ERR_CREATE_POOL_INVALID_TARGET_YIELD
+        )
+        assert!(
+            juniorTargetAPYBps >= seniorTargetAPYBps,
+            ERR_CREATE_POOL_INVALID_TARGET_YIELD
+        )
+        assert!(receivableCount > 0, ERR_CREATE_POOL_INVALID_RECEIVABLE_COUNT)
         assert!(
             size!(receivableIdsData) == receivableCount * PROTOCOL_U256_SLOT_SIZE,
-            CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_ENCODING
+            ERR_CREATE_POOL_INVALID_RECEIVABLE_ENCODING
         )
         assertNoDuplicateReceivableIds(receivableIdsData, receivableCount)
 
@@ -66,16 +68,18 @@ TxScript CreatePoolV2(
                 exists
             ) = receivableRegistry.getReceivableDetails(receivableId)
 
-            assert!(exists, CREATE_POOL_V2_ERR_MISSING_RECEIVABLE)
-            assert!(owner == originator, CREATE_POOL_V2_ERR_INVALID_RECEIVABLE_OWNER)
-            assert!(boundPoolId == 0, CREATE_POOL_V2_ERR_RECEIVABLE_ALREADY_BOUND)
-            assert!(status == 0, CREATE_POOL_V2_ERR_INACTIVE_RECEIVABLE)
-            assert!(navInitialized, CREATE_POOL_V2_ERR_NAV_NOT_INITIALIZED)
-            assert!(isNavFresh(lastNavUpdateTimestamp), CREATE_POOL_V2_ERR_STALE_NAV)
+            assert!(exists, ERR_CREATE_POOL_MISSING_RECEIVABLE)
+            assert!(owner == originator, ERR_CREATE_POOL_INVALID_RECEIVABLE_OWNER)
+            assert!(boundPoolId == 0, ERR_CREATE_POOL_RECEIVABLE_ALREADY_BOUND)
+            assert!(status == 0, ERR_CREATE_POOL_INACTIVE_RECEIVABLE)
+            assert!(navInitialized, ERR_CREATE_POOL_NAV_NOT_INITIALIZED)
+            assert!(isNavFresh(lastNavUpdateTimestamp), ERR_CREATE_POOL_STALE_NAV)
 
             totalCapacity = totalCapacity + fundingValue
             aggregateNav = aggregateNav + currentNav
         }
+        assert!(seniorCapacity > 0 && juniorCapacity > 0, ERR_CREATE_POOL_INVALID_TRANCHE_CAPACITY)
+        assert!(seniorCapacity + juniorCapacity == totalCapacity, ERR_CREATE_POOL_INVALID_TRANCHE_CAPACITY)
 
         let initialShortfall = if (totalCapacity > aggregateNav) totalCapacity - aggregateNav else 0
         let adjustedDefaultRateBps = normalizeExpectedDefaultRateBps(expectedDefaultRateBps)
@@ -95,13 +99,16 @@ TxScript CreatePoolV2(
         let (poolId, poolAddress) = factory.createPool{originator -> ALPH: factoryAlphAmount}(
             stablecoinTokenId,
             originator,
-            fixedAPYBps,
+            seniorTargetAPYBps,
+            juniorTargetAPYBps,
             expectedDefaultRateBps,
             epochLengthSeconds,
             name,
             symbol,
             treasury,
             totalCapacity,
+            seniorCapacity,
+            juniorCapacity,
             receivableCount
         )
 
@@ -129,7 +136,7 @@ TxScript CreatePoolV2(
                 originator,
                 bindingHash
             )
-            assert!(ignoredFundingValue > 0, CREATE_POOL_V2_ERR_MISSING_RECEIVABLE)
+            assert!(ignoredFundingValue > 0, ERR_CREATE_POOL_MISSING_RECEIVABLE)
         }
 
         let _ = pool.syncNavCompliance()
@@ -152,7 +159,7 @@ TxScript CreatePoolV2(
             ) {
                 assert!(
                     receivableId != decodeReceivableId(encodedReceivableIds, comparisonIndex),
-                    CREATE_POOL_V2_ERR_DUPLICATE_RECEIVABLE
+                    ERR_CREATE_POOL_DUPLICATE_RECEIVABLE
                 )
             }
         }

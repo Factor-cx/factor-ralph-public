@@ -3,11 +3,24 @@ const V2_MILLIS_PER_SECOND = 1000
 
 struct WithdrawRequestV2 {
     mut user: Address,
+    mut tranche: U256,
     mut shares: U256,
     mut principalAtRequest: U256,
     mut requestTimestamp: U256,
     mut epochIndex: U256,
     mut processed: Bool
+}
+
+struct EpochSettlementV2 {
+    mut seniorClaim: U256,
+    mut juniorClaim: U256,
+    mut seniorPayable: U256,
+    mut juniorPayable: U256,
+    mut originatorResidual: U256,
+    mut navShortfall: U256,
+    mut reserveUsed: U256,
+    mut stakeSlashed: U256,
+    mut settled: Bool
 }
 
 Contract PoolTemplateV2(
@@ -18,15 +31,20 @@ Contract PoolTemplateV2(
     stakeTokenId: ByteVec,
     poolId: U256,
     originator: Address,
-    fixedAPYBps: U256,
+    seniorTargetAPYBps: U256,
+    juniorTargetAPYBps: U256,
     expectedDefaultRateBps: U256,
     epochLengthSeconds: U256,
     epochStartTimestamp: U256,
     name: ByteVec,
     symbol: ByteVec,
     mut totalCapacity: U256,
+    mut seniorCapacity: U256,
+    mut juniorCapacity: U256,
     mut totalPrincipalExposure: U256,
     mut totalShares: U256,
+    mut seniorTotalShares: U256,
+    mut juniorTotalShares: U256,
     mut nextRequestId: U256,
     mut yieldFeeBps: U256,
     mut treasury: Address,
@@ -41,24 +59,38 @@ Contract PoolTemplateV2(
     mut navComplianceFrozen: Bool,
     mut lastNavReserveReleaseEpoch: U256
 ) extends ExecutionGuard(executionLocked) implements IPoolTemplateV2Like {
-    mapping[Address, U256] shareBalances
+    mapping[Address, U256] seniorShareBalances
+    mapping[Address, U256] juniorShareBalances
     mapping[U256, WithdrawRequestV2] withdrawRequests
+    mapping[U256, EpochSettlementV2] epochSettlements
     mapping[Address, U256] requestCountByUser
     mapping[U256, U256] requestCountByEpoch
     mapping[ByteVec, U256] requestIdsByUser
     mapping[ByteVec, U256] requestIdsByEpoch
 
-    event Deposited(caller: Address, receiver: Address, assets: U256, shares: U256)
-    event SharesTransferred(from: Address, to: Address, shares: U256)
+    event Deposited(caller: Address, receiver: Address, tranche: U256, assets: U256, shares: U256)
+    event SharesTransferred(from: Address, to: Address, tranche: U256, shares: U256)
     event Repaid(poolId: U256, amount: U256, totalAssets: U256)
     event WithdrawRequested(
         poolId: U256,
         requestId: U256,
         user: Address,
+        tranche: U256,
         shares: U256,
         epochIndex: U256
     )
-    event EpochWithdrawalProcessed(poolId: U256, requestId: U256, user: Address, amount: U256)
+    event TrancheWaterfallSettled(
+        poolId: U256,
+        epochIndex: U256,
+        seniorClaim: U256,
+        juniorClaim: U256,
+        seniorPayable: U256,
+        juniorPayable: U256,
+        originatorResidual: U256,
+        navShortfall: U256
+    )
+    event TrancheWaterfallSupportUsed(poolId: U256, epochIndex: U256, reserveUsed: U256, stakeSlashed: U256)
+    event EpochWithdrawalProcessed(poolId: U256, requestId: U256, user: Address, tranche: U256, amount: U256)
     event ReceivableAdded(poolId: U256, receivableId: U256, fundingValue: U256, totalCapacity: U256)
     event YieldFeeCollected(poolId: U256, requestId: U256, interestAmount: U256, feeAmount: U256)
     event YieldFeeUpdated(oldYieldFeeBps: U256, newYieldFeeBps: U256)
@@ -69,6 +101,11 @@ Contract PoolTemplateV2(
     event NavCureReserveWithdrawn(poolId: U256, actor: Address, amount: U256, totalReserve: U256)
 
     const MAX_YIELD_FEE_BPS = 1000
+
+    enum Tranche {
+        Senior = 0
+        Junior = 1
+    }
 
     enum LifecycleState {
         Active = 0
@@ -105,6 +142,10 @@ Contract PoolTemplateV2(
         NavReserveReleaseUnavailable = 25
         InvalidCollateralTokenModel = 26
         DuplicateReceivable = 27
+        InvalidTranche = 28
+        InvalidTrancheCapacity = 29
+        EpochAlreadySettled = 30
+        EpochNotSettled = 31
     }
 
     pub fn totalAssets() -> U256 {
@@ -123,29 +164,72 @@ Contract PoolTemplateV2(
         return receivableCount
     }
 
-    pub fn getShareBalance(account: Address) -> U256 {
-        if (!shareBalances.contains!(account)) {
-            return 0
+    pub fn getTargetAPYBps(tranche: U256) -> U256 {
+        assertValidTranche(tranche)
+        return if (tranche == Tranche.Senior) seniorTargetAPYBps else juniorTargetAPYBps
+    }
+
+    pub fn getTrancheCapacity(tranche: U256) -> U256 {
+        assertValidTranche(tranche)
+        return if (tranche == Tranche.Senior) seniorCapacity else juniorCapacity
+    }
+
+    pub fn getTrancheTotalShares(tranche: U256) -> U256 {
+        assertValidTranche(tranche)
+        return if (tranche == Tranche.Senior) seniorTotalShares else juniorTotalShares
+    }
+
+    pub fn getShareBalance(account: Address, tranche: U256) -> U256 {
+        assertValidTranche(tranche)
+
+        if (tranche == Tranche.Senior) {
+            if (!seniorShareBalances.contains!(account)) {
+                return 0
+            }
+            return seniorShareBalances[account]
         }
 
-        return shareBalances[account]
+        if (!juniorShareBalances.contains!(account)) {
+            return 0
+        }
+        return juniorShareBalances[account]
     }
 
     pub fn getWithdrawRequest(
         requestId: U256
-    ) -> (Address, U256, U256, U256, U256, Bool, Bool) {
+    ) -> (Address, U256, U256, U256, U256, U256, Bool, Bool) {
         if (!withdrawRequests.contains!(requestId)) {
-            return nullContractAddress!(), 0, 0, 0, 0, false, false
+            return nullContractAddress!(), 0, 0, 0, 0, 0, false, false
         }
 
         let request = withdrawRequests[requestId]
         return request.user,
+            request.tranche,
             request.shares,
             request.principalAtRequest,
             request.requestTimestamp,
             request.epochIndex,
             request.processed,
             true
+    }
+
+    pub fn getEpochSettlement(
+        epochIndex: U256
+    ) -> (U256, U256, U256, U256, U256, U256, U256, U256, Bool) {
+        if (!epochSettlements.contains!(epochIndex)) {
+            return 0, 0, 0, 0, 0, 0, 0, 0, false
+        }
+
+        let settlement = epochSettlements[epochIndex]
+        return settlement.seniorClaim,
+            settlement.juniorClaim,
+            settlement.seniorPayable,
+            settlement.juniorPayable,
+            settlement.originatorResidual,
+            settlement.navShortfall,
+            settlement.reserveUsed,
+            settlement.stakeSlashed,
+            settlement.settled
     }
 
     pub fn getRequestCountByUser(user: Address) -> U256 {
@@ -264,28 +348,14 @@ Contract PoolTemplateV2(
         return navComplianceFrozen
     }
 
-    pub fn convertToShares(assets: U256) -> U256 {
-        if (assets == 0) {
-            return 0
-        }
-
-        if (totalShares == 0 || liquidAssets == 0) {
-            return assets
-        }
-
-        return assets * totalShares / liquidAssets
+    pub fn convertToShares(tranche: U256, assets: U256) -> U256 {
+        assertValidTranche(tranche)
+        return assets
     }
 
-    pub fn convertToAssets(shares: U256) -> U256 {
-        if (shares == 0) {
-            return 0
-        }
-
-        if (totalShares == 0 || liquidAssets == 0) {
-            return shares
-        }
-
-        return shares * liquidAssets / totalShares
+    pub fn convertToAssets(tranche: U256, shares: U256) -> U256 {
+        assertValidTranche(tranche)
+        return shares
     }
 
     pub fn previewProcessEpochWithdrawal(
@@ -296,48 +366,89 @@ Contract PoolTemplateV2(
         }
 
         let request = withdrawRequests[requestId]
+        let targetPayout = computeGrossWithdrawalPayout(request)
         let processable = lifecycleState != LifecycleState.Closed &&
             !request.processed &&
-            blockTimeStamp!() >= getEpochEndTimestamp(request.epochIndex)
-        let (payout, feeAmount, toUser) = computeEpochWithdrawalPayout(request)
+            blockTimeStamp!() >= getEpochEndTimestamp(request.epochIndex) &&
+            epochSettlements.contains!(request.epochIndex) &&
+            epochSettlements[request.epochIndex].settled
 
-        return payout, feeAmount, toUser, processable
+        if (!processable) {
+            let (targetFee, targetToUser) = computeFeeAndNetPayout(request, targetPayout)
+            return targetPayout, targetFee, targetToUser, false
+        }
+
+        let paidGross = computeSettledRequestGrossPayout(request, targetPayout, epochSettlements[request.epochIndex])
+        let (feeAmount, toUser) = computeFeeAndNetPayout(request, paidGross)
+
+        return paidGross, feeAmount, toUser, true
+    }
+
+    pub fn getMaxDepositForTranche(tranche: U256) -> U256 {
+        assertValidTranche(tranche)
+        if (lifecycleState != LifecycleState.Active) {
+            return 0
+        }
+
+        let capacity = getTrancheCapacity(tranche)
+        let currentShares = getTrancheTotalShares(tranche)
+        if (currentShares >= capacity) {
+            return 0
+        }
+
+        return capacity - currentShares
+    }
+
+    pub fn getMaxDeposit() -> U256 {
+        return getMaxDepositForTranche(Tranche.Senior) + getMaxDepositForTranche(Tranche.Junior)
     }
 
     @using(preapprovedAssets = true, updateFields = true, payToContractOnly = true, checkExternalCaller = false)
-    pub fn deposit(receiver: Address, assets: U256) -> U256 {
+    pub fn deposit(receiver: Address, tranche: U256, assets: U256) -> U256 {
         assertNotPaused()
         assertActive()
         assertRiskOperational()
+        assertValidTranche(tranche)
         assert!(receiver != nullContractAddress!(), ErrorCodes.InvalidRecipient)
         assert!(assets > 0, ErrorCodes.InvalidAssets)
 
-        let maxDeposit = getMaxDeposit()
+        let maxDeposit = getMaxDepositForTranche(tranche)
         assert!(assets <= maxDeposit, ErrorCodes.MaxDepositExceeded)
 
         let caller = callerAddress!()
-        let shares = convertToShares(assets)
+        let shares = convertToShares(tranche, assets)
         assert!(shares > 0, ErrorCodes.InvalidShares)
 
         transferTokenToSelf!(caller, stablecoinTokenId, assets)
 
         liquidAssets = liquidAssets + assets
         totalShares = totalShares + shares
-        if (shareBalances.contains!(receiver)) {
-            shareBalances[receiver] = shareBalances[receiver] + shares
+        if (tranche == Tranche.Senior) {
+            seniorTotalShares = seniorTotalShares + shares
+            if (seniorShareBalances.contains!(receiver)) {
+                seniorShareBalances[receiver] = seniorShareBalances[receiver] + shares
+            } else {
+                seniorShareBalances.insert!(caller, receiver, shares)
+            }
         } else {
-            shareBalances.insert!(caller, receiver, shares)
+            juniorTotalShares = juniorTotalShares + shares
+            if (juniorShareBalances.contains!(receiver)) {
+                juniorShareBalances[receiver] = juniorShareBalances[receiver] + shares
+            } else {
+                juniorShareBalances.insert!(caller, receiver, shares)
+            }
         }
 
-        emit Deposited(caller, receiver, assets, shares)
+        emit Deposited(caller, receiver, tranche, assets, shares)
 
         return shares
     }
 
     @using(preapprovedAssets = true, checkExternalCaller = false)
-    pub fn transferShares(to: Address, shares: U256) -> () {
+    pub fn transferShares(to: Address, tranche: U256, shares: U256) -> () {
         assertNotPaused()
         assertActive()
+        assertValidTranche(tranche)
         assert!(to != nullContractAddress!(), ErrorCodes.InvalidRecipient)
         assert!(shares > 0, ErrorCodes.InvalidShares)
 
@@ -346,45 +457,34 @@ Contract PoolTemplateV2(
             return
         }
 
-        assert!(shareBalances.contains!(from), ErrorCodes.InsufficientShares)
-        let currentBalance = shareBalances[from]
-        assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
-
-        let remainingBalance = currentBalance - shares
-        if (remainingBalance == 0) {
-            shareBalances.remove!(from, from)
+        removeShareBalance(from, tranche, shares)
+        if (tranche == Tranche.Senior) {
+            if (seniorShareBalances.contains!(to)) {
+                seniorShareBalances[to] = seniorShareBalances[to] + shares
+            } else {
+                seniorShareBalances.insert!(from, to, shares)
+            }
         } else {
-            shareBalances[from] = remainingBalance
+            if (juniorShareBalances.contains!(to)) {
+                juniorShareBalances[to] = juniorShareBalances[to] + shares
+            } else {
+                juniorShareBalances.insert!(from, to, shares)
+            }
         }
 
-        if (shareBalances.contains!(to)) {
-            shareBalances[to] = shareBalances[to] + shares
-        } else {
-            shareBalances.insert!(from, to, shares)
-        }
-
-        emit SharesTransferred(from, to, shares)
+        emit SharesTransferred(from, to, tranche, shares)
     }
 
     @using(preapprovedAssets = true, updateFields = true, checkExternalCaller = false)
-    pub fn requestWithdrawAtEpochEnd(shares: U256) -> U256 {
+    pub fn requestWithdrawAtEpochEnd(tranche: U256, shares: U256) -> U256 {
         assertNotPaused()
         assertNotClosed()
+        assertValidTranche(tranche)
         assert!(shares > 0, ErrorCodes.InvalidShares)
 
         let caller = callerAddress!()
-        let principalAtRequest = convertToAssets(shares)
-        assert!(shareBalances.contains!(caller), ErrorCodes.InsufficientShares)
-
-        let currentBalance = shareBalances[caller]
-        assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
-
-        let remainingBalance = currentBalance - shares
-        if (remainingBalance == 0) {
-            shareBalances.remove!(caller, caller)
-        } else {
-            shareBalances[caller] = remainingBalance
-        }
+        let principalAtRequest = convertToAssets(tranche, shares)
+        removeShareBalance(caller, tranche, shares)
 
         let requestId = nextRequestId
         nextRequestId = nextRequestId + 1
@@ -392,6 +492,7 @@ Contract PoolTemplateV2(
 
         let request = WithdrawRequestV2 {
             user: caller,
+            tranche,
             shares,
             principalAtRequest,
             requestTimestamp: blockTimeStamp!(),
@@ -417,9 +518,77 @@ Contract PoolTemplateV2(
         }
         pendingWithdrawRequestCount = pendingWithdrawRequestCount + 1
 
-        emit WithdrawRequested(poolId, requestId, caller, shares, request.epochIndex)
+        emit WithdrawRequested(poolId, requestId, caller, tranche, shares, request.epochIndex)
 
         return requestId
+    }
+
+    @using(preapprovedAssets = true, updateFields = true, assetsInContract = enforced, checkExternalCaller = false)
+    pub fn settleEpochWithdrawalWaterfall(epochIndex: U256) -> () {
+        assertNotPaused()
+        assertNotClosed()
+        assertNotLocked(ErrorCodes.ExecutionLocked)
+        assert!(blockTimeStamp!() >= getEpochEndTimestamp(epochIndex), ErrorCodes.EpochNotEnded)
+        assert!(!epochSettlements.contains!(epochIndex), ErrorCodes.EpochAlreadySettled)
+
+        enterCriticalSection(ErrorCodes.ExecutionLocked)
+
+        let (seniorClaim, juniorClaim) = computeEpochClaims(epochIndex)
+        let totalClaim = seniorClaim + juniorClaim
+        let (shortfall, ignoredSnapshotTimestamp, navFresh) = getCurrentPoolShortfall()
+        touchU256(ignoredSnapshotTimestamp)
+        assert!(navFresh, ErrorCodes.StaleNav)
+
+        let availableStake = if (canStakeCoverPoolAssets()) getStakingVault().getRemainingStake(poolId) else 0
+        let grossAvailable = liquidAssets + navCureReserve + availableStake
+        let distributable = if (grossAvailable > shortfall) grossAvailable - shortfall else 0
+        let totalPayable = minValue(totalClaim, distributable)
+        let seniorPayable = minValue(seniorClaim, totalPayable)
+        let juniorAvailable = totalPayable - seniorPayable
+        let juniorPayable = minValue(juniorClaim, juniorAvailable)
+        let originatorResidual = if (distributable > totalClaim) distributable - totalClaim else 0
+
+        let neededExtraLiquidity = if (totalPayable > liquidAssets) totalPayable - liquidAssets else 0
+        let reserveUsed = minValue(navCureReserve, neededExtraLiquidity)
+        if (reserveUsed > 0) {
+            navCureReserve = navCureReserve - reserveUsed
+            liquidAssets = liquidAssets + reserveUsed
+        }
+
+        let remainingLiquidityNeed = neededExtraLiquidity - reserveUsed
+        let stakeSlashed = minValue(availableStake, remainingLiquidityNeed)
+        if (stakeSlashed > 0) {
+            getStakingVault().slashToPool(poolId, stakeSlashed)
+            liquidAssets = liquidAssets + stakeSlashed
+        }
+
+        assert!(liquidAssets >= totalPayable, ErrorCodes.InsufficientLiquidity)
+
+        let settlement = EpochSettlementV2 {
+            seniorClaim,
+            juniorClaim,
+            seniorPayable,
+            juniorPayable,
+            originatorResidual,
+            navShortfall: shortfall,
+            reserveUsed,
+            stakeSlashed,
+            settled: true
+        }
+        epochSettlements.insert!(callerAddress!(), epochIndex, settlement)
+
+        emit TrancheWaterfallSettled(
+            poolId,
+            epochIndex,
+            seniorClaim,
+            juniorClaim,
+            seniorPayable,
+            juniorPayable,
+            originatorResidual,
+            shortfall
+        )
+        emit TrancheWaterfallSupportUsed(poolId, epochIndex, reserveUsed, stakeSlashed)
+        exitCriticalSection()
     }
 
     @using(updateFields = true, assetsInContract = true, checkExternalCaller = false)
@@ -434,55 +603,35 @@ Contract PoolTemplateV2(
         assert!(caller == request.user, ErrorCodes.NotRequestOwner)
         assert!(!request.processed, ErrorCodes.WithdrawRequestAlreadyProcessed)
         assert!(blockTimeStamp!() >= getEpochEndTimestamp(request.epochIndex), ErrorCodes.EpochNotEnded)
+        assert!(epochSettlements.contains!(request.epochIndex), ErrorCodes.EpochNotSettled)
 
-        let (payout, feeAmount, toUser) = computeEpochWithdrawalPayout(request)
-        let userLiquidityFromPool = minValue(liquidAssets, toUser)
-        let userShortfall = toUser - userLiquidityFromPool
-        let stakeCanCoverStablecoin = canStakeCoverPoolAssets()
+        let settlement = epochSettlements[request.epochIndex]
+        assert!(settlement.settled, ErrorCodes.EpochNotSettled)
 
-        let availableStakeForUser = if (stakeCanCoverStablecoin) {
-            getStakingVault().getRemainingStake(poolId)
-        } else {
-            0
-        }
-        let userLiquidityFromStake = minValue(userShortfall, availableStakeForUser)
-
-        assert!(
-            userLiquidityFromPool + userLiquidityFromStake >= toUser,
-            ErrorCodes.InsufficientLiquidity
-        )
-
-        let remainingPoolLiquidity = liquidAssets - userLiquidityFromPool
-        let availableStakeAfterUser = availableStakeForUser - userLiquidityFromStake
-        let feeLiquidityFromPool = minValue(remainingPoolLiquidity, feeAmount)
-        let feeShortfall = feeAmount - feeLiquidityFromPool
-        let feeLiquidityFromStake = minValue(feeShortfall, availableStakeAfterUser)
-        let collectedFee = feeLiquidityFromPool + feeLiquidityFromStake
+        let targetPayout = computeGrossWithdrawalPayout(request)
+        let paidGross = computeSettledRequestGrossPayout(request, targetPayout, settlement)
+        let (feeAmount, toUser) = computeFeeAndNetPayout(request, paidGross)
 
         totalShares = totalShares - request.shares
-        if (userLiquidityFromPool > 0) {
-            liquidAssets = liquidAssets - userLiquidityFromPool
-            transferTokenFromSelf!(request.user, stablecoinTokenId, userLiquidityFromPool)
+        if (request.tranche == Tranche.Senior) {
+            seniorTotalShares = seniorTotalShares - request.shares
+        } else {
+            juniorTotalShares = juniorTotalShares - request.shares
         }
-        if (feeLiquidityFromPool > 0) {
-            liquidAssets = liquidAssets - feeLiquidityFromPool
-            transferTokenFromSelf!(treasury, stablecoinTokenId, feeLiquidityFromPool)
+
+        assert!(liquidAssets >= paidGross, ErrorCodes.InsufficientLiquidity)
+        if (toUser > 0) {
+            liquidAssets = liquidAssets - toUser
+            transferTokenFromSelf!(request.user, stablecoinTokenId, toUser)
         }
-        if (userLiquidityFromStake > 0 || feeLiquidityFromStake > 0) {
-            getStakingVault().slashForWithdrawal(
-                poolId,
-                userLiquidityFromStake,
-                request.user,
-                feeLiquidityFromStake,
-                treasury
-            )
-        }
-        if (collectedFee > 0) {
+        if (feeAmount > 0) {
+            liquidAssets = liquidAssets - feeAmount
+            transferTokenFromSelf!(treasury, stablecoinTokenId, feeAmount)
             emit YieldFeeCollected(
                 poolId,
                 requestId,
-                payout - request.principalAtRequest,
-                collectedFee
+                paidGross - minValue(paidGross, request.principalAtRequest),
+                feeAmount
             )
         }
 
@@ -490,7 +639,7 @@ Contract PoolTemplateV2(
         processedRequest.processed = true
         withdrawRequests[requestId] = processedRequest
         pendingWithdrawRequestCount = pendingWithdrawRequestCount - 1
-        emit EpochWithdrawalProcessed(poolId, requestId, request.user, toUser)
+        emit EpochWithdrawalProcessed(poolId, requestId, request.user, request.tranche, toUser)
         exitCriticalSection()
     }
 
@@ -594,7 +743,12 @@ Contract PoolTemplateV2(
     }
 
     @using(preapprovedAssets = true, checkExternalCaller = false)
-    pub fn addReceivable(receivableId: U256, bindingHash: ByteVec) -> U256 {
+    pub fn addReceivable(
+        receivableId: U256,
+        bindingHash: ByteVec,
+        seniorCapacityDelta: U256,
+        juniorCapacityDelta: U256
+    ) -> U256 {
         assertCanAddReceivables()
 
         enterCriticalSection(ErrorCodes.ExecutionLocked)
@@ -607,8 +761,9 @@ Contract PoolTemplateV2(
             originator,
             bindingHash
         )
+        assert!(seniorCapacityDelta + juniorCapacityDelta == fundingValue, ErrorCodes.InvalidTrancheCapacity)
         emit ReceivableAdded(poolId, receivableId, fundingValue, totalCapacity + fundingValue)
-        finalizeReceivableAddition(fundingValue, 1)
+        finalizeReceivableAddition(fundingValue, 1, seniorCapacityDelta, juniorCapacityDelta)
         let currentStake = getStakingVault().getRemainingStake(poolId)
         let totalRequiredStake = getTotalRequiredStake()
         if (currentStake < totalRequiredStake) {
@@ -625,7 +780,9 @@ Contract PoolTemplateV2(
     pub fn addReceivables(
         receivableIdsData: ByteVec,
         receivableIdsCount: U256,
-        bindingHash: ByteVec
+        bindingHash: ByteVec,
+        seniorCapacityDelta: U256,
+        juniorCapacityDelta: U256
     ) -> U256 {
         assertCanAddReceivables()
         assert!(receivableIdsCount > 0, ErrorCodes.InvalidReceivableCount)
@@ -654,7 +811,8 @@ Contract PoolTemplateV2(
             runningTotalCapacity = runningTotalCapacity + fundingValue
         }
 
-        finalizeReceivableAddition(totalFundingValue, receivableIdsCount)
+        assert!(seniorCapacityDelta + juniorCapacityDelta == totalFundingValue, ErrorCodes.InvalidTrancheCapacity)
+        finalizeReceivableAddition(totalFundingValue, receivableIdsCount, seniorCapacityDelta, juniorCapacityDelta)
         let currentStake = getStakingVault().getRemainingStake(poolId)
         let totalRequiredStake = getTotalRequiredStake()
         if (currentStake < totalRequiredStake) {
@@ -740,6 +898,7 @@ Contract PoolTemplateV2(
         assert!(totalPrincipalExposure == 0, ErrorCodes.PrincipalExposureRemaining)
         assert!(pendingWithdrawRequestCount == 0, ErrorCodes.PendingWithdrawalsRemaining)
         assert!(totalShares == 0, ErrorCodes.SharesRemaining)
+        assert!(seniorTotalShares == 0 && juniorTotalShares == 0, ErrorCodes.SharesRemaining)
 
         enterCriticalSection(ErrorCodes.ExecutionLocked)
 
@@ -761,38 +920,107 @@ Contract PoolTemplateV2(
         return epochStartTimestamp + (epochIndex + 1) * epochLengthSeconds * V2_MILLIS_PER_SECOND
     }
 
-    fn computeEpochWithdrawalPayout(request: WithdrawRequestV2) -> (U256, U256, U256) {
+    fn computeGrossWithdrawalPayout(request: WithdrawRequestV2) -> U256 {
         let elapsedSeconds = getEpochEndTimestamp(request.epochIndex) - request.requestTimestamp
-        let interestAmount = request.principalAtRequest * fixedAPYBps * elapsedSeconds /
+        let targetAPYBps = getTargetAPYBps(request.tranche)
+        let interestAmount = request.principalAtRequest * targetAPYBps * elapsedSeconds /
             (PROTOCOL_BPS_DENOMINATOR * V2_SECONDS_PER_YEAR * V2_MILLIS_PER_SECOND)
-        let payout = request.principalAtRequest + interestAmount
+        return request.principalAtRequest + interestAmount
+    }
 
+    fn computeFeeAndNetPayout(request: WithdrawRequestV2, paidGross: U256) -> (U256, U256) {
+        let paidPrincipal = minValue(paidGross, request.principalAtRequest)
+        let paidYield = paidGross - paidPrincipal
         let feeAmount = if (
-            interestAmount > 0 &&
+            paidYield > 0 &&
             yieldFeeBps > 0 &&
             treasury != nullContractAddress!()
         ) {
-            interestAmount * yieldFeeBps / PROTOCOL_BPS_DENOMINATOR
+            paidYield * yieldFeeBps / PROTOCOL_BPS_DENOMINATOR
         } else {
             0
         }
 
-        return payout, feeAmount, payout - feeAmount
+        return feeAmount, paidGross - feeAmount
     }
 
-    fn getMaxDeposit() -> U256 {
-        if (lifecycleState != LifecycleState.Active || liquidAssets >= totalCapacity) {
-            return 0
+    fn computeSettledRequestGrossPayout(
+        request: WithdrawRequestV2,
+        targetPayout: U256,
+        settlement: EpochSettlementV2
+    ) -> U256 {
+        if (request.tranche == Tranche.Senior) {
+            if (settlement.seniorClaim == 0) {
+                return 0
+            }
+            return settlement.seniorPayable * targetPayout / settlement.seniorClaim
         }
 
-        return totalCapacity - liquidAssets
+        if (settlement.juniorClaim == 0) {
+            return 0
+        }
+        return settlement.juniorPayable * targetPayout / settlement.juniorClaim
+    }
+
+    fn computeEpochClaims(epochIndex: U256) -> (U256, U256) {
+        let requestCount = getRequestCountForEpoch(epochIndex)
+        let mut seniorClaim = 0
+        let mut juniorClaim = 0
+
+        for (let mut index = 0; index < requestCount; index = index + 1) {
+            let (requestId, exists) = getRequestIdForEpochAt(epochIndex, index)
+            assert!(exists, ErrorCodes.WithdrawRequestNotFound)
+            let request = loadWithdrawRequest(requestId)
+            if (!request.processed) {
+                let payout = computeGrossWithdrawalPayout(request)
+                if (request.tranche == Tranche.Senior) {
+                    seniorClaim = seniorClaim + payout
+                } else {
+                    juniorClaim = juniorClaim + payout
+                }
+            }
+        }
+
+        return seniorClaim, juniorClaim
     }
 
     @using(updateFields = true)
-    fn finalizeReceivableAddition(totalFundingValue: U256, addedReceivableCount: U256) -> () {
+    fn finalizeReceivableAddition(
+        totalFundingValue: U256,
+        addedReceivableCount: U256,
+        seniorCapacityDelta: U256,
+        juniorCapacityDelta: U256
+    ) -> () {
         totalCapacity = totalCapacity + totalFundingValue
+        seniorCapacity = seniorCapacity + seniorCapacityDelta
+        juniorCapacity = juniorCapacity + juniorCapacityDelta
         totalPrincipalExposure = totalPrincipalExposure + totalFundingValue
         receivableCount = receivableCount + addedReceivableCount
+    }
+
+    @using(assetsInContract = enforced)
+    fn removeShareBalance(account: Address, tranche: U256, shares: U256) -> () {
+        if (tranche == Tranche.Senior) {
+            assert!(seniorShareBalances.contains!(account), ErrorCodes.InsufficientShares)
+            let currentBalance = seniorShareBalances[account]
+            assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
+            let remainingBalance = currentBalance - shares
+            if (remainingBalance == 0) {
+                seniorShareBalances.remove!(account, account)
+            } else {
+                seniorShareBalances[account] = remainingBalance
+            }
+        } else {
+            assert!(juniorShareBalances.contains!(account), ErrorCodes.InsufficientShares)
+            let currentBalance = juniorShareBalances[account]
+            assert!(shares <= currentBalance, ErrorCodes.InsufficientShares)
+            let remainingBalance = currentBalance - shares
+            if (remainingBalance == 0) {
+                juniorShareBalances.remove!(account, account)
+            } else {
+                juniorShareBalances[account] = remainingBalance
+            }
+        }
     }
 
     fn computeRequiredStakeForExposure(exposure: U256) -> U256 {
@@ -879,6 +1107,13 @@ Contract PoolTemplateV2(
 
     fn assertNotClosed() -> () {
         assert!(lifecycleState != LifecycleState.Closed, ErrorCodes.InvalidLifecycleState)
+    }
+
+    fn assertValidTranche(tranche: U256) -> () {
+        assert!(
+            tranche == Tranche.Senior || tranche == Tranche.Junior,
+            ErrorCodes.InvalidTranche
+        )
     }
 
     fn assertRiskOperational() -> () {
